@@ -34,6 +34,7 @@ public enum CommandEvent: Sendable, Equatable {
 
 public enum ContainerClientError: Error, LocalizedError, Sendable {
     case executableNotFound
+    case dockerExecutableNotFound
     case launchFailed(String)
     case outputBufferExceeded
     case shuttingDown
@@ -41,6 +42,7 @@ public enum ContainerClientError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .executableNotFound: "The container CLI could not be found. Set its path in Settings."
+        case .dockerExecutableNotFound: "Install Docker Desktop or make the docker CLI available on PATH, then refresh."
         case .launchFailed(let message): message
         case .outputBufferExceeded: "Command output exceeded the streaming buffer. The command was stopped to avoid losing output."
         case .shuttingDown: "ContainerDesk is shutting down. New commands cannot start."

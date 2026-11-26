@@ -53,6 +53,12 @@ CONTAINERDESK_PROFILES_LIVE_CHECK=1 CONTAINERDESK_PROFILES_IMAGE=docker.io/libra
 
 Choose the image from `container image list`. A cached `docker.io/library/ubuntu:24.04` also works.
 
+To exercise the Docker workspace against a running test engine, choose a Linux image with `sh` and `sleep`. The test runs a uniquely named container, checks its logs and lifecycle states, and removes it. Docker may pull the image. Empty, unavailable and malformed inventories are covered by the offline suite.
+
+```sh
+CONTAINERDESK_DOCKER_TEST_IMAGE=alpine:3.20 swift test --filter DockerContainersLiveTests
+```
+
 The external MLX discovery check expects both Jev v3 models on loopback. If they are absent, run each of these commands in its own terminal. The first run downloads the 8-bit weights.
 
 ```sh
@@ -101,7 +107,7 @@ ContainerDesk is a SwiftPM package with two modules:
 | [`ContainerDeskApp`](../Sources/ContainerDeskApp) | The SwiftUI app: stores, feature screens, and the [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)-based container terminal |
 
 - **Reads are hybrid.** When the installed CLI and API server are verified as matching 1.5.x, container, volume and network lists, plus container inspect and live stats, use Apple’s native API through [`apple/container`](https://github.com/apple/container) and [`apple/containerization`](https://github.com/apple/containerization). Images, registries and machines are read through the CLI, and any failed native read falls back to the CLI. Selecting a CLI path in Settings disables native reads.
-- **Changes go through the CLI.** Actions, builds, plugins and terminals run the `container` executable directly, as argv arrays with no shell expansion. Privileged DNS uses a validated, quoted administrator script. **Edit Limits** uses a separate native stop/backup/delete/create/start transaction gated to exactly 1.5.0.
+- **Changes go through the CLI.** Apple container actions, builds, plugins and terminals run the `container` executable directly. Docker inventory and actions use `docker` with the endpoint captured during inventory. Both use argv arrays with no shell expansion. Privileged DNS uses a validated, quoted administrator script. **Edit Limits** uses a separate native stop/backup/delete/create/start transaction gated to exactly 1.5.0.
 - **The app never starts or stops the runtime on its own.** Service start and stop are explicit controls on the System screen.
 
 For the exact installed CLI map, important plugin limits, sensitive-data handling and verification status, see [docs/CAPABILITIES.md](CAPABILITIES.md).

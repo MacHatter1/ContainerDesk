@@ -5,6 +5,7 @@ import Observation
 @MainActor
 @Observable
 public final class AppStore {
+    let dockerContainers: DockerContainersStore
     let cleanupStore = CleanupStore()
     let pluginLibrary: PluginLibraryStore
     let kubernetesOperations = KubernetesOperationStore()
@@ -177,7 +178,9 @@ public final class AppStore {
     private static let legacyStatsWindowID = "__containerDesk_legacy_stats_target__"
     private let listSections: [ContainerSection] = [.containers, .images, .volumes, .networks, .registries, .machines]
 
-    public init(client: (any ContainerClient)? = nil, defaults: UserDefaults = .standard, stackRepository: ManagedStackRepository = .init()) {
+    public init(client: (any ContainerClient)? = nil, defaults: UserDefaults = .standard, stackRepository: ManagedStackRepository = .init(),
+                dockerClient: any ContainerClient = ProcessContainerClient(resolver: .init(cli: .docker))) {
+        self.dockerContainers = DockerContainersStore(client: dockerClient)
         self.environmentProfiles = EnvironmentProfilesStore()
         self.defaults = defaults
         self.pluginLibrary = PluginLibraryStore(defaults: defaults)
@@ -348,8 +351,25 @@ public final class AppStore {
         defer { runtimeOperations.endCommand(lease) }
         let commandEpoch = clientEpoch
         let affected = monitoring.beginCommand(request, containers: snapshots[.containers]?.items ?? [])
-        let canRetry = allowRetry && request.isSafeToRetry
-        var record = OperationRecord(title: title, commandPreview: request.preview, canRetry: canRetry, canCancel: allowCancellation)
+        var succeeded = false
+        defer {
+            if clientEpoch == commandEpoch { monitoring.finishCommand(request, affected: affected, succeeded: succeeded) }
+        }
+        let result = try await executeTracked(request, title: title, using: requestClient, cli: .apple,
+                                              canRetry: allowRetry && request.isSafeToRetry, allowCancellation: allowCancellation)
+        succeeded = true
+        return result
+    }
+
+    func executeDocker(_ request: CommandRequest, title: String, using client: any ContainerClient) async throws -> CommandResult {
+        try await executeTracked(request, title: title, using: client, cli: .docker, canRetry: false, allowCancellation: true)
+    }
+
+    private func executeTracked(_ request: CommandRequest, title: String, using requestClient: any ContainerClient,
+                                cli: ContainerCLI, canRetry: Bool, allowCancellation: Bool) async throws -> CommandResult {
+        try Task.checkCancellation()
+        guard !isShuttingDown else { throw RuntimeOperationError.shuttingDown }
+        var record = OperationRecord(title: title, commandPreview: request.preview(for: cli), canRetry: canRetry, canCancel: allowCancellation)
         defer { ownedCommandTasks[record.id] = nil }
         operations.insert(record, at: 0)
         if canRetry { retryRequests[record.id] = request }
@@ -363,7 +383,6 @@ public final class AppStore {
             }
             operationCancellers[record.id] = nil
             let wasCancelled = (allowCancellation && Task.isCancelled) || operations.first(where: { $0.id == record.id })?.state == .cancelled
-            if clientEpoch == commandEpoch { monitoring.finishCommand(request, affected: affected, succeeded: result.succeeded && !wasCancelled) }
             record.finishedAt = .now
             record.exitCode = result.exitCode
             if wasCancelled {
@@ -380,7 +399,6 @@ public final class AppStore {
             retryRequests[record.id] = nil
             return result
         } catch {
-            if clientEpoch == commandEpoch { monitoring.finishCommand(request, affected: affected, succeeded: false) }
             operationCancellers[record.id] = nil
             let wasCancelled = (allowCancellation && Task.isCancelled) || operations.first(where: { $0.id == record.id })?.state == .cancelled
             if allowCancellation && Task.isCancelled {
@@ -569,6 +587,14 @@ public final class AppStore {
         return try await execute(request, title: "Retry: \(original.title)")
     }
 
+    /// The Containers browser publishes each engine's inventory as soon as that read finishes.
+    func refreshContainerList(force: Bool = false) async {
+        guard !isShuttingDown else { return }
+        async let apple: Void = refresh(.containers, force: force)
+        async let docker: Void = dockerContainers.refresh(force: force)
+        _ = await (apple, docker)
+    }
+
     /// A read-only refresh; sensitive JSON stays transient and is reduced to curated identifiers and labels.
     public func refresh(_ section: ContainerSection, force: Bool = false) async {
         await refresh(section, minimumGeneration: force ? (refreshGenerations[section] ?? 0) + 1 : nil, epoch: clientEpoch)
@@ -656,7 +682,8 @@ public final class AppStore {
 
     public func refreshAll() async {
         await withTaskGroup(of: Void.self) { group in
-            for section in listSections { group.addTask { await self.refresh(section, force: true) } }
+            for section in listSections where section != .containers { group.addTask { await self.refresh(section, force: true) } }
+            group.addTask { await self.refreshContainerList(force: true) }
         }
         await refreshSystemVersion()
         if lastCapabilitiesRefresh.map({ Date.now.timeIntervalSince($0) >= 60 }) ?? true { await refreshCapabilities() }
@@ -694,7 +721,8 @@ public final class AppStore {
             resourcePollingTokens[section] = token
             resourcePollingTasks[section] = Task { [weak self] in
                 guard let self else { return }
-                await refresh(section)
+                if section == .containers && selectedSections.contains(.containers) { await refreshContainerList() }
+                else { await refresh(section) }
                 if resourcePollingTokens[section] == token {
                     resourcePollingTasks[section] = nil
                     resourcePollingTokens[section] = nil

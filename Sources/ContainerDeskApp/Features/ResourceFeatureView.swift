@@ -27,8 +27,35 @@ struct ResourceFeatureView: View {
         }
     }
     private var selected: ResourceSummary? {
+        if section == .containers {
+            guard let id = focusedRowID, id.hasPrefix("apple/"),
+                  let item = snapshot.items.first(where: { ContainerListRow.appleID($0.id) == id }),
+                  ContainerListRow(apple: item).matches(state.query) else { return nil }
+            return item
+        }
         if let focusedResourceID = state.focusedID, state.selection.contains(focusedResourceID) { return snapshot.items.first { $0.id == focusedResourceID } }
         return sortedItems.first { state.selection.contains($0.id) }
+    }
+    private var focusedRowID: String? {
+        if let id = state.focusedID, state.selection.contains(id) { return id }
+        return state.selection.first
+    }
+    private var selectedDocker: DockerContainerTarget? {
+        guard section == .containers, let id = focusedRowID, id.hasPrefix("docker/"),
+              let inventory = store.dockerContainers.inventory,
+              let item = inventory.containers.first(where: { DockerContainerTarget.listID($0.id, on: inventory.endpoint) == id })
+        else { return nil }
+        let target = DockerContainerTarget(container: item, endpoint: inventory.endpoint)
+        return ContainerListRow(docker: target).matches(state.query) ? target : nil
+    }
+    private var containerRows: [ContainerListRow] {
+        let rows = ContainerListRow.rows(apple: snapshot.items, docker: store.dockerContainers.inventory)
+        return state.query.isEmpty ? rows : rows.filter { $0.matches(state.query) }
+    }
+    private var visibleItemCount: Int {
+        guard section == .containers else { return items.count }
+        if state.query.isEmpty { return snapshot.items.count + (store.dockerContainers.inventory?.containers.count ?? 0) }
+        return containerRows.count
     }
     private var sortedItems: [ResourceSummary] { items.sorted(using: state.sortOrder) }
     private var mutationsUnavailable: Bool { state.operation.isRunning || state.choosingArchive || store.limitsOperationContainerID != nil }
@@ -64,7 +91,7 @@ struct ResourceFeatureView: View {
         }
         .task {
             guard isActive else { return }
-            await store.refresh(section)
+            await refreshBrowser()
         }
         .sheet(isPresented: $state.showingCreate, onDismiss: { state.initialImage = "" }) {
             if section == .containers || (section == .images && !state.initialImage.isEmpty) {
@@ -99,6 +126,7 @@ struct ResourceFeatureView: View {
         } message: { review in
             Text(review.confirmationMessage)
         }
+        .modifier(DockerContainerPresentations(app: store, state: state))
         .onChange(of: state.selection) { old, new in
             if let focusedResourceID = state.focusedID, !new.contains(focusedResourceID) { state.focusedID = new.first }
             if state.focusedID == nil { state.focusedID = new.first }
@@ -132,7 +160,9 @@ struct ResourceFeatureView: View {
 
     private var detailPaneContainer: some View {
         VStack(spacing: 0) {
-            if let selected {
+            if let selectedDocker {
+                DockerContainerDetails(target: selectedDocker, app: store, state: state)
+            } else if let selected {
                 ResourceDetailPane(resource: selected, section: section, tab: $state.detailTab, transientText: $state.transientText, store: store, limitsOperationInProgress: store.limitsOperationContainerID == selected.id, activation: activation, operationState: operationState(for: selected.id), actionsUnavailable: mutationsUnavailable, detailState: state.detailState, terminalSession: state.terminalSession, currentResourceID: { self.selected?.id }) { presentNotice($0) } action: { kind in
                     requestAction(kind, for: selected)
                 } onRun: { image in
@@ -161,7 +191,14 @@ struct ResourceFeatureView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(minHeight: selected == nil ? 78 : 240, idealHeight: selected == nil ? 96 : 320, maxHeight: selected == nil ? 96 : .infinity, alignment: .top)
+        .frame(minHeight: hasDetail ? 240 : 78, idealHeight: hasDetail ? 320 : 96, maxHeight: hasDetail ? .infinity : 96, alignment: .top)
+    }
+
+    private var hasDetail: Bool { selected != nil || selectedDocker != nil }
+
+    private func refreshBrowser(force: Bool = false) async {
+        if section == .containers { await store.refreshContainerList(force: force) }
+        else { await store.refresh(section, force: force) }
     }
 
     @ViewBuilder private var resourceTable: some View {
@@ -177,28 +214,44 @@ struct ResourceFeatureView: View {
     }
 
     private var containersTable: some View {
-        Table(sortedItems, selection: $state.selection, sortOrder: $state.sortOrder) {
-            TableColumn("Container", value: \.title) { item in
-                ResourceNameCell(item: item, section: .containers, title: item.title, id: shortID(item.id), isSelected: state.selection.contains(item.id))
+        let rows = containerRows.sorted(using: state.containerSortOrder)
+        return Table(rows, selection: $state.selection, sortOrder: $state.containerSortOrder) {
+            TableColumn("Container", value: \.summary.title) { row in
+                ResourceNameCell(item: row.summary, section: .containers, title: row.summary.title, id: shortID(row.summary.id),
+                                 isSelected: state.selection.contains(row.id), runtimeLabel: row.docker == nil ? nil : "Docker")
             }
             .width(min: 155, ideal: 230)
-            TableColumn("Image") { Text($0.details.imageReference.map(shortImageReference) ?? "—").lineLimit(1).foregroundStyle(.secondary) }.width(min: 120, ideal: 180)
-            TableColumn("State", value: \.sortState) { item in
-                if let operationStatus = operationState(for: item.id) {
+            TableColumn("Image") { Text($0.summary.details.imageReference.map(shortImageReference) ?? "—").lineLimit(1).foregroundStyle(.secondary) }.width(min: 120, ideal: 180)
+            TableColumn("State", value: \.summary.sortState) { row in
+                if row.docker == nil, let operationStatus = operationState(for: row.summary.id) {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text(operationStatus).font(.caption)
                     }
                 } else {
-                    StateBadge(state: item.state ?? "Unknown")
+                    StateBadge(state: row.summary.state ?? "Unknown")
                 }
             }.width(min: 85, ideal: 110)
-            TableColumn("Ports") { Text(ports($0.details.publishedPorts)).font(.caption.monospaced()).lineLimit(1) }.width(min: 100, ideal: 150)
-            TableColumn("CPU % limit") { containerCPUGauge($0, isSelected: state.selection.contains($0.id)).help(cpuGaugeHelp($0)) }.width(min: 112, ideal: 132)
-            TableColumn("Memory") { containerMemoryGauge($0, isSelected: state.selection.contains($0.id)) }.width(min: 130, ideal: 150)
+            TableColumn("Ports") { row in
+                let value = row.docker?.container.ports ?? ports(row.summary.details.publishedPorts)
+                Text(value.isEmpty ? "—" : value).font(.caption.monospaced()).lineLimit(1)
+            }.width(min: 100, ideal: 150)
+            TableColumn("CPU % limit") { row in
+                if row.docker != nil { Text("—").foregroundStyle(.secondary) }
+                else { containerCPUGauge(row.summary, isSelected: state.selection.contains(row.id)).help(cpuGaugeHelp(row.summary)) }
+            }.width(min: 112, ideal: 132)
+            TableColumn("Memory") { row in
+                if row.docker != nil { Text("—").foregroundStyle(.secondary) }
+                else { containerMemoryGauge(row.summary, isSelected: state.selection.contains(row.id)) }
+            }.width(min: 130, ideal: 150)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contextMenu(forSelectionType: String.self) { resourceContextMenu($0) }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if ids.count == 1, let row = rows.first(where: { ids.contains($0.id) }) {
+                if let target = row.docker { DockerContainerButtons(target: target, app: store, state: state) }
+                else { resourceContextMenu([row.summary.id]) }
+            } else if ids.count > 1 { Text("Choose one row to act on") }
+        }
     }
 
     private var imagesTable: some View {
@@ -303,8 +356,9 @@ struct ResourceFeatureView: View {
 
     private func showDetails(for id: String, tab: ResourceDetailTab) {
         if selected?.id != id { state.requestedDetailTab = tab }
-        state.selection = [id]
-        state.focusedID = id
+        let key = section == .containers ? ContainerListRow.appleID(id) : id
+        state.selection = [key]
+        state.focusedID = key
         state.detailTab = tab
     }
 
@@ -354,7 +408,12 @@ struct ResourceFeatureView: View {
     }
 
     @ViewBuilder private var operationFeedback: some View {
-        if let review = state.operation.activeReview {
+        if section == .containers, let title = store.dockerContainers.operationTitle {
+            ProgressView(title).controlSize(.small).padding(8)
+        } else if let failure = state.dockerError {
+            InlineNotice(message: failure, kind: .error, title: "Docker Action Failed") { state.dockerError = nil }
+                .padding(.horizontal, 14).padding(.vertical, 8)
+        } else if let review = state.operation.activeReview {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
                 Text(review.progressMessage).font(.callout)
@@ -385,7 +444,7 @@ struct ResourceFeatureView: View {
 
     private func resourceActionControls(searchWidth: CGFloat, compact: Bool) -> some View {
         HStack(spacing: 8) {
-            Button { Task { await store.refresh(section, force: true) } } label: { Image(systemName: "arrow.clockwise") }
+            Button { Task { await refreshBrowser(force: true) } } label: { Image(systemName: "arrow.clockwise") }
                 .help("Refresh \(section.title)").accessibilityLabel("Refresh \(section.title)")
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -401,48 +460,83 @@ struct ResourceFeatureView: View {
                 .help("Manage reusable environment profiles").accessibilityLabel("Manage environment profiles")
             }
             Menu {
-                ForEach(secondaryActions, id: \.title) { action in
-                    Button(action.title, systemImage: action.symbol) {
-                        if action.kind == .prune {
-                            openCleanup(CleanupCategory(rawValue: section.rawValue))
-                        } else {
-                            requestAction(action.kind, for: selected)
-                        }
-                    }
-                    .disabled(
-                        mutationsUnavailable ||
-                        (state.selection.count > 1 && requiresSingleTarget(action.kind)) ||
-                        ([.start, .restart, .save].contains(action.kind) && selected == nil) ||
-                        (action.kind == .start && selected.map(isRunning) == true) ||
-                        (action.kind == .restart && selected.map(isRunning) != true) ||
-                        (action.kind == .stopAll && !snapshot.items.contains(where: isRunning))
-                    )
+                if let selectedDocker, state.selection.count == 1 {
+                    DockerContainerButtons(target: selectedDocker, app: store, state: state)
+                } else {
+                    appleResourceMenu.disabled(section == .containers && !appleContainersAvailable)
                 }
-                if section == .containers {
-                    Button("Edit Limits…", systemImage: "slider.horizontal.3") {
-                        state.limitsTarget = selected
-                    }
-                    .disabled(selected == nil || state.selection.count > 1 || store.cliPath != nil || mutationsUnavailable)
-                    .help(store.cliPath != nil ? "Edit Limits requires the default Apple Container CLI; a CLI override is active" : store.limitsOperationContainerID != nil ? "A container limits recreation is already in progress" : "Recreate the selected container with new CPU and memory limits")
-                }
-                Divider()
-                if ResourceActionRouting.supportsDelete(section) {
-                    Button(state.selection.count > 1 ? "Delete One Resource…" : "Delete Selected…", systemImage: "trash", role: .destructive) {
-                        requestAction(.delete, for: selected)
-                    }
-                    .disabled(selected == nil || state.selection.count > 1 || mutationsUnavailable)
-                }
-                if supportsAdvanced { Button("Advanced CLI Command…", systemImage: "terminal") { state.showingAdvanced = true } }
             } label: { Image(systemName: "ellipsis.circle") }
                 .help("More actions").accessibilityLabel("More resource actions")
-            Button { state.showingCreate = true } label: {
-                Label(compact ? "Create" : primaryActionTitle, systemImage: primaryActionSymbol)
-                    .fontWeight(.semibold)
+            if section == .containers {
+                Menu {
+                    Button("Run Apple Container…") { state.showingCreate = true }
+                        .disabled(!appleContainersAvailable)
+                    Button("Run Docker Container…", action: showDockerRun)
+                        .disabled(store.dockerContainers.inventory == nil)
+                } label: {
+                    Label(compact ? "Run" : "Run Container", systemImage: "play.fill").fontWeight(.semibold)
+                } primaryAction: {
+                    if selectedDocker != nil || !appleContainersAvailable { showDockerRun() }
+                    else { state.showingCreate = true }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!appleContainersAvailable && store.dockerContainers.inventory == nil)
+            } else {
+                Button { state.showingCreate = true } label: {
+                    Label(compact ? "Create" : primaryActionTitle, systemImage: primaryActionSymbol)
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .help(primaryActionTitle)
             }
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut("n", modifiers: [.command, .shift])
-            .help(primaryActionTitle)
         }
+    }
+
+    private var appleContainersAvailable: Bool {
+        if case .unavailable = store.capability(for: .containers) { return false }
+        if case .failed = snapshot.state { return false }
+        return true
+    }
+
+    private func showDockerRun() {
+        if let endpoint = store.dockerContainers.inventory?.endpoint { state.dockerSheet = .run(endpoint) }
+    }
+
+    @ViewBuilder private var appleResourceMenu: some View {
+        ForEach(secondaryActions, id: \.title) { action in
+            Button(action.title, systemImage: action.symbol) {
+                if action.kind == .prune {
+                    openCleanup(CleanupCategory(rawValue: section.rawValue))
+                } else {
+                    requestAction(action.kind, for: selected)
+                }
+            }
+            .disabled(
+                mutationsUnavailable ||
+                (state.selection.count > 1 && requiresSingleTarget(action.kind)) ||
+                ([.start, .restart, .save].contains(action.kind) && selected == nil) ||
+                (action.kind == .start && selected.map(isRunning) == true) ||
+                (action.kind == .restart && selected.map(isRunning) != true) ||
+                (action.kind == .stopAll && !snapshot.items.contains(where: isRunning))
+            )
+        }
+        if section == .containers {
+            Button("Edit Limits…", systemImage: "slider.horizontal.3") {
+                state.limitsTarget = selected
+            }
+            .disabled(selected == nil || state.selection.count > 1 || store.cliPath != nil || mutationsUnavailable)
+            .help(store.cliPath != nil ? "Edit Limits requires the default Apple Container CLI; a CLI override is active" : store.limitsOperationContainerID != nil ? "A container limits recreation is already in progress" : "Recreate the selected container with new CPU and memory limits")
+        }
+        Divider()
+        if ResourceActionRouting.supportsDelete(section) {
+            Button(state.selection.count > 1 ? "Delete One Resource…" : "Delete Selected…", systemImage: "trash", role: .destructive) {
+                requestAction(.delete, for: selected)
+            }
+            .disabled(selected == nil || state.selection.count > 1 || mutationsUnavailable)
+        }
+        if supportsAdvanced { Button("Advanced CLI Command…", systemImage: "terminal") { state.showingAdvanced = true } }
     }
 
     private var sectionTint: Color {
@@ -475,8 +569,9 @@ struct ResourceFeatureView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            Text("\(items.count) items").monospacedDigit().foregroundStyle(.secondary)
+            Text("\(visibleItemCount) items").monospacedDigit().foregroundStyle(.secondary)
             snapshotState
+            if section == .containers { DockerConnectionStatus(store: store.dockerContainers) }
             if let backend = store.resourceReadBackends[section] {
                 Label(backend == .nativeAPI ? "Native API" : (store.cliPath == nil && store.resourceReadFallbackReasons[section] != nil ? "CLI fallback" : "CLI"), systemImage: backend == .nativeAPI ? "bolt.horizontal.circle" : "terminal")
                     .foregroundStyle(.secondary)
@@ -491,14 +586,13 @@ struct ResourceFeatureView: View {
     private var summaryText: String {
         switch section {
         case .containers:
-            let running = snapshot.items.filter { ($0.state ?? "").localizedCaseInsensitiveContains("running") }.count
-            let stopped = snapshot.items.filter {
-                let state = ($0.state ?? "").lowercased()
-                return state.contains("stopped") || state.contains("exited")
-            }.count
-            let other = snapshot.items.count - running - stopped
+            let states = snapshot.items.map { ($0.state ?? "").lowercased() }
+                + (store.dockerContainers.inventory?.containers.map(\.state) ?? [])
+            let running = states.filter { $0.contains("running") }.count
+            let stopped = states.filter { $0.contains("stopped") || $0.contains("exited") || $0 == "created" }.count
+            let other = states.count - running - stopped
             let otherSummary = other > 0 ? "  ·  \(other) other" : ""
-            return "\(snapshot.items.count) containers  ·  \(running) running  ·  \(stopped) stopped\(otherSummary)"
+            return "\(states.count) containers  ·  \(running) running  ·  \(stopped) stopped\(otherSummary)"
         case .images:
             let groups = Dictionary(grouping: snapshot.items) { $0.details.digest ?? $0.details.imageReference ?? $0.id }
             let sizes = groups.values.compactMap { group in group.compactMap(\.details.sizeBytes).first }
@@ -654,8 +748,10 @@ struct ResourceFeatureView: View {
         switch snapshot.state {
         case .idle: Label("Not loaded", systemImage: "circle.dashed").foregroundStyle(.secondary)
         case .loading: Label("Refreshing", systemImage: "arrow.trianglehead.2.clockwise").foregroundStyle(.secondary)
-        case .loaded: Label("Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-        case .failed(let message): Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).lineLimit(1)
+        case .loaded: Label(section == .containers ? "Apple ready" : "Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+        case .failed(let message):
+            Label(section == .containers ? "Apple unavailable" : message, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange).lineLimit(1).help(message)
         }
     }
 
@@ -680,7 +776,7 @@ struct ResourceFeatureView: View {
     }
     private var secondaryActions: [ResourceToolbarAction] {
         switch section {
-        case .containers: [.init("Start Selected", "play.fill", .start), .init("Restart Selected…", "arrow.clockwise", .restart), .init("Stop All…", "stop.fill", .stopAll), .init("Remove Stopped", "trash", .prune)]
+        case .containers: [.init("Start Selected", "play.fill", .start), .init("Restart Selected…", "arrow.clockwise", .restart), .init("Stop All Apple Containers…", "stop.fill", .stopAll), .init("Remove Stopped Apple Containers", "trash", .prune)]
         case .images: [.init("Push Image…", "arrow.up.circle", .push), .init("Load Archive…", "archivebox", .load), .init("Save Archive…", "square.and.arrow.down", .save), .init("Prune Unused", "trash", .prune)]
         case .volumes: [.init("Prune Unused", "trash", .prune)]
         case .networks: [.init("Prune Unused", "trash", .prune)]
@@ -718,6 +814,7 @@ private struct ResourceNameCell: View {
     let title: String
     let id: String
     var isSelected = false
+    var runtimeLabel: String? = nil
 
     var body: some View {
         HStack(spacing: 9) {
@@ -725,6 +822,12 @@ private struct ResourceNameCell: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text(title).font(.body.weight(.medium)).lineLimit(1).foregroundStyle(isSelected ? Color.white : Color.primary)
+                    if let runtimeLabel {
+                        Text(runtimeLabel).font(.caption2.weight(.semibold)).fixedSize()
+                            .foregroundStyle(isSelected ? Color.white : Color.blue)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(.blue.opacity(0.14), in: Capsule())
+                    }
                     if item.details.isDefault == true { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
                 }
                 if item.id != item.title { Text(id).font(.caption.monospaced()).foregroundStyle(isSelected ? Color.white.opacity(0.8) : Color.secondary).lineLimit(1) }

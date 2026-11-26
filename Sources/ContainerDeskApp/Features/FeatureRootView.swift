@@ -48,7 +48,7 @@ struct FeatureRootView: View {
     }
 
     private var unavailableReason: String? {
-        if section == .mlxModels || section == .cleanup || section == .stacks || section == .logs {
+        if section == .containers || section == .mlxModels || section == .cleanup || section == .stacks || section == .logs {
             return nil
         }
         if case .unavailable(let reason) = store.capability(for: section) { return reason }
