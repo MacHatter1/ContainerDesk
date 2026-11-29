@@ -74,6 +74,81 @@ struct ResourceJSONDecoderTests {
         #expect(items.first?.details.digest == "sha256:fixturehash")
     }
 
+    @Test func digestQualifiedImageReferenceProvidesIdentityWhenDescriptorIsAbsent() throws {
+        let digest = String(repeating: "a", count: 64)
+        let json = "[{\"id\":\"image\",\"configuration\":{\"name\":\"demo@sha256:\(digest)\"}}]"
+        let item = try #require(ResourceJSONDecoder.summaries(from: Data(json.utf8), section: .images).first)
+        #expect(item.instanceIdentity == .imageDescriptorDigest("sha256:\(digest)"))
+    }
+
+    @Test func decodesInstanceIdentityFromNativeAndCLIResourceDates() throws {
+        let json = #"[{"id":"container","configuration":{"name":"web","creationDate":721692800.25},"status":{"state":"running"}},{"id":"volume","configuration":{"name":"cache","creationDate":"2023-11-14T22:13:20.250Z"}},{"id":"network","configuration":{"name":"private","creationDate":"2023-11-14T22:13:20Z"}},{"id":"machine","createdDate":"2023-11-14T22:13:20.250+00:00"}]"#
+        let containers = try ResourceJSONDecoder.summaries(from: Data(json.utf8), section: .containers)
+        let volumes = try ResourceJSONDecoder.summaries(from: Data(json.utf8), section: .volumes)
+        let networks = try ResourceJSONDecoder.summaries(from: Data(json.utf8), section: .networks)
+        let machines = try ResourceJSONDecoder.summaries(from: Data(json.utf8), section: .machines)
+        let numeric = try #require(containers.first?.instanceIdentity)
+        let fractionalISO = try #require(volumes.first(where: { $0.id == "volume" })?.instanceIdentity)
+        let wholeSecondISO = try #require(networks.first(where: { $0.id == "network" })?.instanceIdentity)
+        let machineDate = try #require(machines.last?.instanceIdentity)
+        #expect(numeric.matches(fractionalISO))
+        #expect(wholeSecondISO.matches(fractionalISO))
+        #expect(machineDate.matches(numeric))
+        let changedFraction = try #require(ResourceJSONDecoder.summaries(
+            from: Data(#"[{"id":"container","configuration":{"creationDate":"2023-11-14T22:13:20.251Z"}}]"#.utf8),
+            section: .containers
+        ).first?.instanceIdentity)
+        let stoppedState = try #require(ResourceJSONDecoder.summaries(
+            from: Data(#"[{"id":"container","configuration":{"creationDate":"2023-11-14T22:13:20.250Z"},"status":{"state":"stopped"}}]"#.utf8),
+            section: .containers
+        ).first)
+        #expect(numeric.matches(changedFraction))
+        #expect(!fractionalISO.matches(changedFraction))
+        #expect(containers.first?.state == "running")
+        #expect(stoppedState.state == "stopped")
+        #expect(numeric.matches(try #require(stoppedState.instanceIdentity)))
+    }
+
+    @Test func missingInvalidAndSyntheticEpochDatesRemainListableWithoutIdentity() throws {
+        let json = #"[{"id":"missing","configuration":{"name":"missing"}},{"id":"invalid","configuration":{"creationDate":"not-a-date"}},{"id":"epoch","configuration":{"creationDate":0}}]"#
+        let items = try ResourceJSONDecoder.summaries(from: Data(json.utf8), section: .containers)
+        #expect(items.count == 3)
+        #expect(items.allSatisfy { $0.instanceIdentity == nil })
+    }
+
+    @Test func imageIdentityUsesIndexDigestInsteadOfUnchangedARMVariant() throws {
+        let variant = String(repeating: "a", count: 64)
+        let firstIndex = String(repeating: "b", count: 64)
+        let secondIndex = String(repeating: "c", count: 64)
+        let json = """
+        [
+          {"id":"one","configuration":{"name":"demo:stable","descriptor":{"digest":"sha256:\(firstIndex)"}},"variants":[{"digest":"sha256:\(variant)","platform":{"os":"linux","architecture":"arm64"}}]},
+          {"id":"two","configuration":{"name":"demo:stable","descriptor":{"digest":"sha256:\(secondIndex)"}},"variants":[{"digest":"sha256:\(variant)","platform":{"os":"linux","architecture":"arm64"}}]}
+        ]
+        """
+        let items = try ResourceJSONDecoder.summaries(from: Data(json.utf8), section: .images)
+        #expect(items.map { $0.details.digest } == ["sha256:\(variant)", "sha256:\(variant)"])
+        let first = try #require(items[0].instanceIdentity)
+        let second = try #require(items[1].instanceIdentity)
+        #expect(!first.matches(second))
+    }
+
+    @Test func rejectsInvalidOrInconsistentImageIdentityDigests() throws {
+        let valid = String(repeating: "a", count: 64)
+        let other = String(repeating: "b", count: 64)
+        let json = """
+        [
+          {"id":"bad","configuration":{"name":"demo:tag","descriptor":{"digest":"sha256:short"}}},
+          {"id":"conflict","configuration":{"name":"demo@sha256:\(valid)","descriptor":{"digest":"sha256:\(other)"}}},
+          {"id":"valid-ref","configuration":{"name":"demo@sha256:\(valid)"}}
+        ]
+        """
+        let items = try ResourceJSONDecoder.summaries(from: Data(json.utf8), section: .images)
+        #expect(items[0].instanceIdentity == nil)
+        #expect(items[1].instanceIdentity == nil)
+        #expect(items[2].instanceIdentity == .imageDescriptorDigest("sha256:\(valid)"))
+    }
+
     @Test func decodesVolumeNetworkMachineAndRegistryAllowlist() throws {
         let fixtures: [(String, ResourceSummary, ContainerSection)] = [
             (
