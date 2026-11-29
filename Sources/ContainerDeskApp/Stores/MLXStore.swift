@@ -223,10 +223,25 @@ final class MLXStore {
         await configureAndRefresh()
     }
 
-    func trash(_ model: MLXModelRecord) async throws {
-        guard model.source == .appManagedDownload else { return }
-        guard !isModelInUse(model.id) else { throw MLXError.operationFailed("Stop this model's local server before moving it to Trash.") }
-        try await service.trashManagedModel(id: model.id)
+    func makeTrashTarget(for model: MLXModelRecord) throws -> MLXManagedModelTrashTarget {
+        let root = configuration.managedModelsDirectory.standardizedFileURL
+        let path = model.path.standardizedFileURL
+        guard model.source == .appManagedDownload,
+              let repositoryID = model.repositoryID,
+              model.id == "managed:\(repositoryID)",
+              path.deletingLastPathComponent().path == root.path,
+              path.path != root.path else {
+            throw MLXError.operationFailed("The managed model folder changed. Refresh the model list and review the Trash action again.")
+        }
+        return MLXManagedModelTrashTarget(modelID: model.id, repositoryID: repositoryID, path: path, managedRoot: root)
+    }
+
+    func trash(_ target: MLXManagedModelTrashTarget) async throws {
+        guard target.managedRoot.standardizedFileURL.path == configuration.managedModelsDirectory.standardizedFileURL.path else {
+            throw MLXError.operationFailed("The managed model folder changed. Refresh the model list and review the Trash action again.")
+        }
+        guard !isModelInUse(target.modelID) else { throw MLXError.operationFailed("Stop this model's local server before moving it to Trash.") }
+        try await service.trashManagedModel(target)
         await refresh()
     }
 

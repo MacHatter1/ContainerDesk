@@ -73,6 +73,21 @@ public struct MLXModelRecord: Identifiable, Sendable, Equatable {
     }
 }
 
+/// The concrete managed model copy reviewed by the user before moving it to Trash.
+public struct MLXManagedModelTrashTarget: Sendable, Equatable {
+    public let modelID: String
+    public let repositoryID: String
+    public let path: URL
+    public let managedRoot: URL
+
+    public init(modelID: String, repositoryID: String, path: URL, managedRoot: URL) {
+        self.modelID = modelID
+        self.repositoryID = repositoryID
+        self.path = path.standardizedFileURL
+        self.managedRoot = managedRoot.standardizedFileURL
+    }
+}
+
 public struct MLXModelDownloadRequest: Sendable, Equatable {
     public let repositoryID: String
 
@@ -208,7 +223,7 @@ public protocol MLXModelService: Sendable {
     func stopServer(id: UUID) async throws
     func serverEvents(id: UUID) async -> AsyncStream<MLXServerEvent>
     func ownedServers() async -> [MLXServerSession]
-    func trashManagedModel(id: String) async throws
+    func trashManagedModel(_ target: MLXManagedModelTrashTarget) async throws
     func forgetImportedModel(at url: URL) async
     func chat(serverID: UUID, messages: [MLXChatMessage], options: MLXChatOptions) async -> AsyncThrowingStream<String, Error>
     func stopAllOwnedServers() async

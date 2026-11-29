@@ -26,6 +26,7 @@ public actor DefaultMLXModelService: MLXModelService {
     private let processFactory: any MLXExecutableProcessFactory
     private let chatTransport: any MLXChatStreamingTransport
     private let catalogScanner: any MLXModelCatalogScanning
+    private let moveManagedModelToTrash: @Sendable (URL) throws -> Void
     private var catalogScan: CatalogScan?
     private(set) var catalogWaiterCount = 0
     private var cachedCapability: MLXCapability?
@@ -39,6 +40,7 @@ public actor DefaultMLXModelService: MLXModelService {
     private var shutdownOperation: Task<Void, Never>?
     private var nextServerTerminalOrder: UInt64 = 0
     private var startupTimeout: Duration = .seconds(300)
+    private var managedRootRevision: UInt64 = 0
 
     public init(
         configuration: MLXConfiguration = MLXConfiguration(),
@@ -54,6 +56,7 @@ public actor DefaultMLXModelService: MLXModelService {
         self.processFactory = processFactory
         self.chatTransport = chatTransport
         self.catalogScanner = DefaultMLXModelCatalogScanner()
+        self.moveManagedModelToTrash = { try Self.moveItemToTrash($0) }
         self.startupTimeout = startupTimeout
     }
 
@@ -63,7 +66,8 @@ public actor DefaultMLXModelService: MLXModelService {
         capabilityProbe: any MLXCapabilityProbing = MLXToolchainDetector(),
         processFactory: any MLXExecutableProcessFactory = DefaultMLXExecutableProcessFactory(),
         chatTransport: any MLXChatStreamingTransport = MLXOpenAIChatTransport(),
-        catalogScanner: any MLXModelCatalogScanning
+        catalogScanner: any MLXModelCatalogScanning,
+        moveManagedModelToTrash: @escaping @Sendable (URL) throws -> Void = { try Self.moveItemToTrash($0) }
     ) {
         self.configuration = configuration
         self.environment = environment
@@ -71,6 +75,7 @@ public actor DefaultMLXModelService: MLXModelService {
         self.processFactory = processFactory
         self.chatTransport = chatTransport
         self.catalogScanner = catalogScanner
+        self.moveManagedModelToTrash = moveManagedModelToTrash
     }
 
     public func configure(_ configuration: MLXConfiguration) async {
@@ -80,6 +85,9 @@ public actor DefaultMLXModelService: MLXModelService {
         capabilityTask?.task.cancel()
         capabilityTask = nil
         guard self.configuration != configuration else { return }
+        if self.configuration.managedModelsDirectory.standardizedFileURL.path != configuration.managedModelsDirectory.standardizedFileURL.path {
+            managedRootRevision &+= 1
+        }
         self.configuration = configuration
         catalogScan?.cancellation.cancel()
         catalogScan?.task.cancel()
@@ -413,24 +421,64 @@ public actor DefaultMLXModelService: MLXModelService {
         servers.values.map(\.session).sorted { $0.id.uuidString < $1.id.uuidString }
     }
 
-    public func trashManagedModel(id: String) async throws {
-        let catalog = MLXModelCatalog(configuration: configuration, environment: environment)
-        guard let model = await catalog.listLocalModels().first(where: { $0.id == id && $0.source == .appManagedDownload }),
-              let repositoryID = model.repositoryID,
-              MLXModelCatalog.isDirectChild(model.path, of: configuration.managedModelsDirectory),
-              let manifest = MLXModelCatalog.managedManifest(at: model.path), manifest.repositoryID == repositoryID,
-              let canonicalRoot = try? configuration.managedModelsDirectory.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]),
+    public func trashManagedModel(_ target: MLXManagedModelTrashTarget) async throws {
+        try Task.checkCancellation()
+        guard !isShuttingDown else { throw MLXError.operationFailed("The MLX service is shutting down.") }
+        let reviewedRoot = target.managedRoot.standardizedFileURL
+        guard reviewedRoot.path == configuration.managedModelsDirectory.standardizedFileURL.path else {
+            throw Self.staleTrashReviewError
+        }
+        let startingRootRevision = managedRootRevision
+
+        let models: [MLXModelRecord]
+        do {
+            models = try await listLocalModels()
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            guard !isShuttingDown else { throw MLXError.operationFailed("The MLX service is shutting down.") }
+            if managedRootRevision != startingRootRevision || configuration.managedModelsDirectory.standardizedFileURL.path != reviewedRoot.path {
+                throw Self.staleTrashReviewError
+            }
+            throw error
+        }
+
+        try Task.checkCancellation()
+        guard !isShuttingDown else { throw MLXError.operationFailed("The MLX service is shutting down.") }
+        guard managedRootRevision == startingRootRevision,
+              configuration.managedModelsDirectory.standardizedFileURL.path == reviewedRoot.path else {
+            throw Self.staleTrashReviewError
+        }
+        let reviewedPath = target.path.standardizedFileURL
+        guard let model = models.first(where: { $0.id == target.modelID }),
+              model.source == .appManagedDownload,
+              model.id == "managed:\(target.repositoryID)",
+              model.repositoryID == target.repositoryID,
+              model.path.standardizedFileURL.path == reviewedPath.path,
+              let expectedPath = try? MLXModelCatalog.managedPath(for: target.repositoryID, root: reviewedRoot),
+              expectedPath.standardizedFileURL.path == reviewedPath.path,
+              MLXModelCatalog.isDirectChild(reviewedPath, of: reviewedRoot),
+              let manifest = MLXModelCatalog.managedManifest(at: reviewedPath),
+              manifest.repositoryID == target.repositoryID,
+              let canonicalRoot = try? reviewedRoot.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]),
               canonicalRoot.isDirectory == true,
-              model.path.deletingLastPathComponent().standardizedFileURL.path == configuration.managedModelsDirectory.standardizedFileURL.path else {
+              reviewedPath.deletingLastPathComponent().standardizedFileURL.path == reviewedRoot.path else {
             throw MLXError.invalidModelDirectory
         }
-        guard !downloadingRepositories.contains(repositoryID) else { throw MLXError.operationFailed("Cancel this model's download before moving it to Trash.") }
-        guard !servers.values.contains(where: { $0.session.modelID == id && [.starting, .running, .stopping].contains($0.session.state) }) else {
+        guard !downloadingRepositories.contains(target.repositoryID) else { throw MLXError.operationFailed("Cancel this model's download before moving it to Trash.") }
+        guard !servers.values.contains(where: { $0.session.modelID == target.modelID && [.starting, .running, .stopping].contains($0.session.state) }) else {
             throw MLXError.operationFailed("Stop this model's local server before moving it to Trash.")
         }
-        var trashedURL: NSURL?
-        do { try FileManager.default.trashItem(at: model.path, resultingItemURL: &trashedURL) }
+        do { try moveManagedModelToTrash(reviewedPath) }
         catch { throw MLXError.operationFailed("Could not move the app-managed model to Trash.") }
+    }
+
+    private static var staleTrashReviewError: MLXError {
+        .operationFailed("The managed model folder changed. Refresh the model list and review the Trash action again.")
+    }
+
+    static func moveItemToTrash(_ url: URL) throws {
+        var trashedURL: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
     }
 
     public func chat(serverID: UUID, messages: [MLXChatMessage], options: MLXChatOptions) async -> AsyncThrowingStream<String, Error> {
