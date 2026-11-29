@@ -67,7 +67,7 @@ public actor DefaultMLXModelService: MLXModelService {
         processFactory: any MLXExecutableProcessFactory = DefaultMLXExecutableProcessFactory(),
         chatTransport: any MLXChatStreamingTransport = MLXOpenAIChatTransport(),
         catalogScanner: any MLXModelCatalogScanning,
-        moveManagedModelToTrash: @escaping @Sendable (URL) throws -> Void = { try Self.moveItemToTrash($0) }
+        moveManagedModelToTrash: @escaping @Sendable (URL) throws -> Void = { try DefaultMLXModelService.moveItemToTrash($0) }
     ) {
         self.configuration = configuration
         self.environment = environment
