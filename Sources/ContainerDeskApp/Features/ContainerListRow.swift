@@ -24,7 +24,7 @@ struct ContainerListRow: Identifiable {
     static func rows(apple: [ResourceSummary], docker: DockerInventory?) -> [Self] {
         var rows = apple.map(Self.init(apple:))
         if let docker {
-            rows += docker.containers.map { Self(docker: DockerContainerTarget(container: $0, endpoint: docker.endpoint)) }
+            rows += docker.containers.map { Self(docker: DockerContainerTarget(container: $0, connection: docker.connection)) }
         }
         return rows
     }
@@ -39,13 +39,8 @@ struct ContainerListRow: Identifiable {
 
 struct DockerContainerTarget: Identifiable {
     let container: DockerContainer
-    let endpoint: DockerEndpoint
-    var id: String { Self.listID(container.id, on: endpoint) }
+    let connection: DockerEngineConnection
+    var id: String { Self.listID(container.id, on: connection) }
 
-    static func listID(_ rawID: String, on endpoint: DockerEndpoint) -> String {
-        switch endpoint {
-        case .context(let name): "docker/context/\(name)/\(rawID)"
-        case .environmentHost: "docker/host/\(rawID)"
-        }
-    }
+    static func listID(_ rawID: String, on connection: DockerEngineConnection) -> String { connection.listID(for: rawID) }
 }

@@ -12,13 +12,17 @@ public enum DockerEndpoint: Hashable, Sendable {
         }
     }
 
-    public func containerRequest(_ arguments: [String], captureLimit: Int = 128_000, timeout: Duration = .seconds(60)) -> CommandRequest {
-        let prefix: [String]
+    /// Arguments that pin a Docker invocation to the selected context. Environment-host
+    /// routing deliberately keeps using Docker's inherited host and TLS configuration.
+    public var routingPrefix: [String] {
         switch self {
-        case .context(let name): prefix = ["--context", name]
-        case .environmentHost: prefix = [] // The inherited host and TLS settings select the daemon.
+        case .context(let name): ["--context", name]
+        case .environmentHost: []
         }
-        return CommandRequest(arguments: prefix + ["container"] + arguments, captureLimit: captureLimit,
+    }
+
+    public func containerRequest(_ arguments: [String], captureLimit: Int = 128_000, timeout: Duration = .seconds(60)) -> CommandRequest {
+        return CommandRequest(arguments: routingPrefix + ["container"] + arguments, captureLimit: captureLimit,
                               suppressOutputEvents: true, timeout: timeout)
     }
 

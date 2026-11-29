@@ -23,6 +23,7 @@ public enum ResourceJSONDecoder {
             let title: String
             let subtitle: String?
             let details: ResourceDetails
+            var instanceIdentity: ResourceInstanceIdentity?
             var summaryID = id
             switch section {
             case .containers:
@@ -36,6 +37,7 @@ public enum ResourceJSONDecoder {
                     cpuAllocation: int(resources["cpus"]),
                     memoryLimitBytes: int64(resources["memoryInBytes"])
                 )
+                instanceIdentity = creationIdentity(config["creationDate"])
             case .images:
                 let reference = nestedString(in: object, paths: [["configuration", "name"]]) ?? displayName ?? id
                 let (repository, tag, referenceDigest) = splitImageReference(reference)
@@ -51,6 +53,7 @@ public enum ResourceJSONDecoder {
                     sizeBytes: variants.sizeBytes,
                     digest: variants.digest ?? referenceDigest
                 )
+                instanceIdentity = imageIdentity(descriptor: config["descriptor"], referenceDigest: referenceDigest)
             case .volumes:
                 title = displayName ?? id
                 subtitle = displayName == nil ? nil : shortID(id, excluding: displayName)
@@ -59,6 +62,7 @@ public enum ResourceJSONDecoder {
                     driver: nestedString(in: object, paths: [["configuration", "driver"]]),
                     labels: safeLabels(config["labels"])
                 )
+                instanceIdentity = creationIdentity(config["creationDate"])
             case .networks:
                 title = displayName ?? id
                 subtitle = displayName == nil ? nil : shortID(id, excluding: displayName)
@@ -69,6 +73,7 @@ public enum ResourceJSONDecoder {
                     isInternal: bool(options["internal"]) ?? bool(config["internal"]),
                     labels: safeLabels(config["labels"])
                 )
+                instanceIdentity = creationIdentity(config["creationDate"])
             case .machines:
                 title = displayName ?? id
                 subtitle = displayName == nil ? nil : shortID(id, excluding: displayName)
@@ -78,6 +83,7 @@ public enum ResourceJSONDecoder {
                     memoryBytes: int64(object["memory"]) ?? int64(resources["memoryInBytes"]) ?? int64(config["memoryInBytes"]),
                     isDefault: bool(object["isDefault"]) ?? bool(object["default"]) ?? bool(config["isDefault"])
                 )
+                instanceIdentity = creationIdentity(object["createdDate"])
             case .registries:
                 title = displayName ?? id
                 subtitle = nil
@@ -88,7 +94,7 @@ public enum ResourceJSONDecoder {
                 details = .init()
             }
             let state = firstString(in: object, keys: ["state", "State", "status", "Status"]) ?? nestedString(in: object, paths: [["status", "state"], ["status", "status"], ["state", "status"]])
-            summaries.append(ResourceSummary(id: summaryID, title: title, subtitle: subtitle, state: state, details: details))
+            summaries.append(ResourceSummary(id: summaryID, title: title, subtitle: subtitle, state: state, details: details, instanceIdentity: instanceIdentity))
         }
         return summaries
     }
@@ -105,6 +111,83 @@ public enum ResourceJSONDecoder {
         guard let colon = reference.lastIndex(of: ":"),
               !reference[colon...].contains("/") else { return (reference, nil, nil) }
         return (String(reference[..<colon]), String(reference[reference.index(after: colon)...]), nil)
+    }
+
+    private static func imageIdentity(descriptor: Any?, referenceDigest: String?) -> ResourceInstanceIdentity? {
+        let descriptorObject = descriptor as? [String: Any]
+        let descriptorValue = descriptorObject?["digest"] as? String
+        let descriptorDigest = descriptorValue.flatMap(validatedDigest)
+        let reference = referenceDigest.flatMap(validatedDigest)
+        if descriptor != nil, descriptorValue == nil { return nil }
+        if descriptorValue != nil, descriptorDigest == nil { return nil }
+        if referenceDigest != nil, reference == nil { return nil }
+        if let descriptorDigest, let reference, descriptorDigest != reference { return nil }
+        guard let digest = descriptorDigest ?? reference else { return nil }
+        return .imageDescriptorDigest(digest)
+    }
+
+    private static func validatedDigest(_ value: String) -> String? {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let algorithm = String(parts[0]).lowercased()
+        let encoded = String(parts[1]).lowercased()
+        let expectedLength: Int
+        switch algorithm {
+        case "sha256": expectedLength = 64
+        case "sha384": expectedLength = 96
+        case "sha512": expectedLength = 128
+        default: return nil
+        }
+        guard encoded.count == expectedLength, encoded.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return "\(algorithm):\(encoded)"
+    }
+
+    private static func creationIdentity(_ value: Any?) -> ResourceInstanceIdentity? {
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            let referenceSeconds = number.doubleValue
+            let wholeReferenceSeconds = floor(referenceSeconds)
+            guard referenceSeconds.isFinite else { return nil }
+            // JSONEncoder writes a round-trippable number and drops unnecessary trailing
+            // zeros. A shorter spelling does not mean the native timestamp was rounded.
+            let text = number.stringValue
+            let decimalNanos = referenceSeconds >= 0 && !text.lowercased().contains("e")
+                ? fractionalNanoseconds(in: text) : nil
+            let nanos = decimalNanos ?? Int32(((referenceSeconds - wholeReferenceSeconds) * 1_000_000_000).rounded())
+            return makeCreationIdentity(unixSeconds: wholeReferenceSeconds + 978_307_200,
+                                        fractionalDigits: 9, fractionalNanoseconds: nanos)
+        }
+        guard let text = value as? String else { return nil }
+        let fractional = text.contains(".")
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = fractional ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
+        guard let date = formatter.date(from: text) else { return nil }
+        let digits = fractional ? fractionalDigits(in: text) : 0
+        return makeCreationIdentity(unixSeconds: date.timeIntervalSince1970, fractionalDigits: digits, fractionalNanoseconds: fractional ? fractionalNanoseconds(in: text) : nil)
+    }
+
+    private static func makeCreationIdentity(unixSeconds: Double, fractionalDigits: Int, fractionalNanoseconds: Int32? = nil) -> ResourceInstanceIdentity? {
+        guard unixSeconds.isFinite, abs(unixSeconds) < Double(Int64.max / 2) else { return nil }
+        let seconds = floor(unixSeconds)
+        guard seconds != 0, seconds != 978_307_200 else { return nil }
+        let nanoseconds = fractionalNanoseconds ?? Int32(((unixSeconds - seconds) * 1_000_000_000).rounded())
+        let normalizedSeconds = nanoseconds == 1_000_000_000 ? Int64(seconds) + 1 : Int64(seconds)
+        let normalizedNanos = nanoseconds == 1_000_000_000 ? 0 : nanoseconds
+        return .creationTime(seconds: normalizedSeconds, nanoseconds: normalizedNanos, fractionalDigits: min(max(fractionalDigits, 0), 9))
+    }
+
+    private static func fractionalDigits(in number: String) -> Int {
+        guard let dot = number.firstIndex(of: ".") else { return 0 }
+        let suffix = number[number.index(after: dot)...]
+        let digits = suffix.prefix { $0.isNumber }.count
+        return min(digits, 9)
+    }
+
+    private static func fractionalNanoseconds(in value: String) -> Int32? {
+        guard let dot = value.firstIndex(of: ".") else { return 0 }
+        let digits = value[value.index(after: dot)...].prefix { $0.isNumber }
+        guard !digits.isEmpty else { return nil }
+        let nanos = String(digits.prefix(9)).padding(toLength: 9, withPad: "0", startingAt: 0)
+        return Int32(nanos)
     }
 
     private static func imageVariants(config: [String: Any], object: [String: Any]) throws -> (platform: String?, sizeBytes: Int64?, digest: String?) {

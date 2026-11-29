@@ -4,6 +4,80 @@ import Testing
 
 @Suite(.serialized)
 struct MLXModelCatalogSingleFlightTests {
+    @Test func trashReviewIsInvalidatedWhenManagedRootChangesAwayAndBackDuringScan() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configurationA = MLXConfiguration(managedModelsDirectory: root.appendingPathComponent("trash-a"))
+        let configurationB = MLXConfiguration(managedModelsDirectory: root.appendingPathComponent("trash-b"))
+        let scanner = HeldCatalogScanner()
+        let moves = LockedMoveCount()
+        let service = DefaultMLXModelService(
+            configuration: configurationA,
+            environment: [:],
+            catalogScanner: scanner,
+            moveManagedModelToTrash: { _ in moves.increment() }
+        )
+        let target = MLXManagedModelTrashTarget(
+            modelID: "managed:owner/model", repositoryID: "owner/model",
+            path: configurationA.managedModelsDirectory.appendingPathComponent("model"),
+            managedRoot: configurationA.managedModelsDirectory
+        )
+        defer {
+            scanner.release(configurationA)
+            Task { await service.shutdown() }
+        }
+
+        let request = Task { try await service.trashManagedModel(target) }
+        #expect(await scanner.waitForInvocationCount(1))
+        await service.configure(configurationB)
+        await service.configure(configurationA)
+        scanner.release(configurationA)
+
+        do {
+            try await request.value
+            Issue.record("A root change away and back must invalidate the in-flight review.")
+        } catch {
+            #expect(error.localizedDescription.contains("managed model folder changed"))
+        }
+        #expect(moves.value() == 0)
+    }
+
+    @Test func trashPreservesCallerCancellationWhileCatalogPreflightIsHeld() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = MLXConfiguration(managedModelsDirectory: root.appendingPathComponent("trash-cancel"))
+        let scanner = HeldCatalogScanner()
+        let moves = LockedMoveCount()
+        let service = DefaultMLXModelService(
+            configuration: configuration,
+            environment: [:],
+            catalogScanner: scanner,
+            moveManagedModelToTrash: { _ in moves.increment() }
+        )
+        let target = MLXManagedModelTrashTarget(
+            modelID: "managed:owner/model", repositoryID: "owner/model",
+            path: configuration.managedModelsDirectory.appendingPathComponent("model"),
+            managedRoot: configuration.managedModelsDirectory
+        )
+        defer {
+            scanner.release(configuration)
+            Task { await service.shutdown() }
+        }
+
+        let request = Task { try await service.trashManagedModel(target) }
+        #expect(await scanner.waitForInvocationCount(1))
+        request.cancel()
+        scanner.release(configuration)
+
+        do {
+            try await request.value
+            Issue.record("Caller cancellation must stop the Trash preflight.")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        #expect(moves.value() == 0)
+    }
+
     @Test func simultaneousRefreshesForSameConfigurationShareOneScan() async throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -269,6 +343,13 @@ private final class HeldCatalogScanner: MLXModelCatalogScanning, @unchecked Send
         }
         return wasCancelled(configuration)
     }
+}
+
+private final class LockedMoveCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.lock(); count += 1; lock.unlock() }
+    func value() -> Int { lock.lock(); defer { lock.unlock() }; return count }
 }
 
 private func temporaryDirectory() -> URL {

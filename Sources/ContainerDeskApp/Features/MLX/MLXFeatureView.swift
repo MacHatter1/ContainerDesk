@@ -2,6 +2,11 @@ import AppKit
 import ContainerDeskCore
 import SwiftUI
 
+private struct MLXRemovalReview {
+    let model: MLXModelRecord
+    let trashTarget: MLXManagedModelTrashTarget?
+}
+
 struct MLXFeatureView: View {
     @Bindable var store: MLXStore
     @Bindable var externalStore: ExternalMLXStore
@@ -15,7 +20,7 @@ struct MLXFeatureView: View {
     @State private var detailTab = "Overview"
     @State private var showingDownload = false
     @State private var showingStopConfirmation: MLXServerSession?
-    @State private var showingRemoveConfirmation: MLXModelRecord?
+    @State private var showingRemoveConfirmation: MLXRemovalReview?
     @State private var errorMessage: String?
     @State private var notice: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -86,20 +91,22 @@ struct MLXFeatureView: View {
         .confirmationDialog("Remove this model reference?", isPresented: Binding(
             get: { showingRemoveConfirmation != nil }, set: { if !$0 { showingRemoveConfirmation = nil } }
         ), titleVisibility: .visible, presenting: showingRemoveConfirmation) { model in
-            Button(model.source == .appManagedDownload ? "Move to Trash" : "Forget Reference", role: .destructive) {
+            Button(model.trashTarget == nil ? "Forget Reference" : "Move to Trash", role: .destructive) {
                 Task {
                     do {
-                        if model.source == .appManagedDownload { try await store.trash(model) }
-                        else { try await store.forget(model) }
-                        if selectedID == model.id { selectedID = nil }
+                        if let target = model.trashTarget { try await store.trash(target) }
+                        else { try await store.forget(model.model) }
+                        if selectedID == model.model.id { selectedID = nil }
                     } catch { errorMessage = error.localizedDescription }
                 }
             }
             Button("Cancel", role: .cancel) { }
         } message: { model in
-            Text(model.source == .appManagedDownload
-                 ? "Move the ContainerDesk-managed copy of \(model.displayName) to macOS Trash. Cached and imported files will not be changed."
-                 : "Remove \(model.displayName) from ContainerDesk. The files in its folder will remain untouched.")
+            if let target = model.trashTarget {
+                Text("Move the ContainerDesk-managed copy of \(model.model.displayName) at \(target.path.path) to macOS Trash. Cached and imported files will not be changed.")
+            } else {
+                Text("Remove \(model.model.displayName) from ContainerDesk. The files in its folder will remain untouched.")
+            }
         }
         .alert("MLX", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("OK", role: .cancel) { errorMessage = nil }
@@ -266,7 +273,7 @@ struct MLXFeatureView: View {
             if model.source == .appManagedDownload || model.source == .importedDirectory {
                 Menu {
                     Button(model.source == .appManagedDownload ? "Move to Trash…" : "Forget Reference…", systemImage: "trash", role: .destructive) {
-                        showingRemoveConfirmation = model
+                        beginRemovalReview(for: model)
                     }
                     .disabled(store.isModelInUse(model.id))
                 } label: { Image(systemName: "ellipsis") }
@@ -276,6 +283,15 @@ struct MLXFeatureView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 13)
+    }
+
+    private func beginRemovalReview(for model: MLXModelRecord) {
+        do {
+            let target = model.source == .appManagedDownload ? try store.makeTrashTarget(for: model) : nil
+            showingRemoveConfirmation = MLXRemovalReview(model: model, trashTarget: target)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func overview(_ model: MLXModelRecord) -> some View {

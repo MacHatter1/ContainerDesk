@@ -6,13 +6,44 @@ public struct ResourceSummary: Identifiable, Sendable, Equatable {
     public let subtitle: String?
     public let state: String?
     public let details: ResourceDetails
+    public let instanceIdentity: ResourceInstanceIdentity?
 
-    public init(id: String, title: String, subtitle: String? = nil, state: String? = nil, details: ResourceDetails = .init()) {
+    public init(id: String, title: String, subtitle: String? = nil, state: String? = nil, details: ResourceDetails = .init(), instanceIdentity: ResourceInstanceIdentity? = nil) {
         self.id = id
         self.title = title
         self.subtitle = subtitle
         self.state = state
         self.details = details
+        self.instanceIdentity = instanceIdentity
+    }
+}
+
+/// Stable, allowlisted identity used to make sure an action still targets the reviewed resource.
+public enum ResourceInstanceIdentity: Sendable, Equatable {
+    /// `fractionalDigits` records the precision exposed by the source (0 means whole seconds).
+    case creationTime(seconds: Int64, nanoseconds: Int32, fractionalDigits: Int)
+    case imageDescriptorDigest(String)
+
+    /// Compares timestamps at the precision shared by both sources. ISO timestamps and native
+    /// JSONEncoder dates that expose fractional seconds retain that precision; when either source
+    /// only reports whole seconds, fractional differences within that second are not distinguishable.
+    public func matches(_ other: ResourceInstanceIdentity) -> Bool {
+        switch (self, other) {
+        case let (.imageDescriptorDigest(left), .imageDescriptorDigest(right)):
+            return left == right
+        case let (.creationTime(ls, ln, lp), .creationTime(rs, rn, rp)):
+            let digits = min(max(min(lp, rp), 0), 9)
+            guard ls == rs else { return false }
+            guard digits > 0 else { return true }
+            let quantum = Self.pow10(9 - digits)
+            return ln / quantum == rn / quantum
+        default:
+            return false
+        }
+    }
+
+    private static func pow10(_ exponent: Int) -> Int32 {
+        (0..<exponent).reduce(Int32(1)) { value, _ in value * 10 }
     }
 }
 

@@ -17,7 +17,7 @@ struct DockerConnectionStatus: View {
         .popover(isPresented: $showingStatus) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Docker Engine").font(.headline)
-                Text(store.inventory?.endpoint.label ?? store.loadError ?? "Connecting…").textSelection(.enabled)
+                Text(store.inventory?.connection.endpoint.label ?? store.loadError ?? "Connecting…").textSelection(.enabled)
                 Button("Refresh Docker") { Task { await store.refresh(force: true) } }
                     .disabled(store.isRefreshing)
             }.padding().frame(idealWidth: 330)
@@ -33,7 +33,7 @@ struct DockerContainerDetails: View {
     var body: some View {
         ScrollView {
             AccentPanel(title: target.container.name, symbol: "shippingbox.fill", tint: .blue) {
-                Text("Docker · \(target.endpoint.label)").foregroundStyle(.secondary)
+                Text("Docker · \(target.connection.endpoint.label)").foregroundStyle(.secondary)
                 HStack { DockerContainerButtons(target: target, app: app, state: state) }
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                     detail("Status", target.container.status)
@@ -73,14 +73,14 @@ struct DockerActionReview {
     let action: DockerContainerAction
     let target: DockerContainerTarget
     var message: String {
-        let command = action.request(for: target.container, on: target.endpoint).preview(for: .docker)
+        let command = action.request(for: target.container, on: target.connection.endpoint).preview(for: .docker)
         let consequence = action == .remove ? "This deletes the container and its writable layer.\n\n" : ""
-        return "\(consequence)\(target.endpoint.label)\n\(command)"
+        return "\(consequence)\(target.connection.endpoint.label)\n\(command)"
     }
 }
 
 enum DockerSheet: Identifiable {
-    case run(DockerEndpoint), logs(DockerContainerTarget)
+    case run(DockerEngineConnection), logs(DockerContainerTarget)
     var id: String {
         switch self {
         case .run: "run"
@@ -103,7 +103,7 @@ struct DockerContainerPresentations: ViewModifier {
                         state.dockerError = nil
                         do {
                             try await app.dockerContainers.perform(review.action, on: review.target.container,
-                                                                   endpoint: review.target.endpoint, app: app)
+                                                                   connection: review.target.connection, app: app)
                         } catch { state.dockerError = error.localizedDescription }
                     }
                 }
@@ -111,16 +111,16 @@ struct DockerContainerPresentations: ViewModifier {
             } message: { Text($0.message) }
             .sheet(item: $state.dockerSheet) { sheet in
                 switch sheet {
-                case .run(let endpoint):
-                    DockerRunSheet(app: app, endpoint: endpoint) { id in
-                        guard app.dockerContainers.inventory?.endpoint == endpoint else { return }
+                case .run(let connection):
+                    DockerRunSheet(app: app, connection: connection) { id in
+                        guard app.dockerContainers.inventory?.connection == connection else { return }
                         state.query = ""
-                        let key = DockerContainerTarget.listID(id, on: endpoint)
+                        let key = DockerContainerTarget.listID(id, on: connection)
                         state.selection = [key]
                         state.focusedID = key
                     }
                 case .logs(let target):
-                    DockerLogsSheet(app: app, container: target.container, endpoint: target.endpoint)
+                    DockerLogsSheet(app: app, container: target.container, connection: target.connection)
                 }
             }
     }
@@ -128,7 +128,7 @@ struct DockerContainerPresentations: ViewModifier {
 
 private struct DockerRunSheet: View {
     let app: AppStore
-    let endpoint: DockerEndpoint
+    let connection: DockerEngineConnection
     let onRun: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var form = DockerRunConfiguration()
@@ -138,7 +138,7 @@ private struct DockerRunSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Run Docker Container").font(ContainerDeskTypography.title)
-            Text(endpoint.label).foregroundStyle(.secondary)
+            Text(connection.endpoint.label).foregroundStyle(.secondary)
             Form {
                 TextField("Image", text: $form.image, prompt: Text("nginx:alpine"))
                 TextField("Name", text: $form.name, prompt: Text("Assigned by Docker"))
@@ -158,7 +158,7 @@ private struct DockerRunSheet: View {
                     launch = Task {
                         defer { launch = nil }
                         do {
-                            let id = try await app.dockerContainers.run(form, endpoint: endpoint, app: app)
+                            let id = try await app.dockerContainers.run(form, connection: connection, app: app)
                             try Task.checkCancellation()
                             onRun(id)
                             dismiss()
@@ -175,7 +175,7 @@ private struct DockerRunSheet: View {
 private struct DockerLogsSheet: View {
     let app: AppStore
     let container: DockerContainer
-    let endpoint: DockerEndpoint
+    let connection: DockerEngineConnection
     @Environment(\.dismiss) private var dismiss
     @State private var output: String?
     @State private var error: String?
@@ -186,7 +186,7 @@ private struct DockerLogsSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(container.name).font(ContainerDeskTypography.title)
-                    Text("\(endpoint.label) · Last 200 log lines").foregroundStyle(.secondary)
+                    Text("\(connection.endpoint.label) · Last 200 log lines").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Refresh", systemImage: "arrow.clockwise") { revision += 1 }
@@ -207,8 +207,8 @@ private struct DockerLogsSheet: View {
             output = nil
             error = nil
             do {
-                let result = try await app.dockerContainers.logs(for: container, endpoint: endpoint, app: app)
-                let request = container.logsRequest(on: endpoint)
+                let result = try await app.dockerContainers.logs(for: container, connection: connection, app: app)
+                let request = container.logsRequest(on: connection.endpoint)
                 var text = result.standardOutput
                 if !result.standardError.isEmpty {
                     if !text.isEmpty { text += "\n\nStandard error\n" }

@@ -2,6 +2,16 @@ import ContainerDeskCore
 import Foundation
 import Observation
 
+enum ResourceActionPreflightError: LocalizedError {
+    case unverifiable, cancelled
+    var errorDescription: String? {
+        switch self {
+        case .unverifiable: "The reviewed resource could not be verified. Refresh the list and review this action again."
+        case .cancelled: "The action was cancelled before the reviewed resource could be verified."
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class AppStore {
@@ -203,14 +213,68 @@ public final class AppStore {
 
     struct ReviewedRuntime {
         fileprivate let client: any ContainerClient
+        fileprivate let reader: ContainerResourceReader
         fileprivate let epoch: Int
     }
 
-    func captureReviewedRuntime() -> ReviewedRuntime { .init(client: client, epoch: clientEpoch) }
+    func captureReviewedRuntime() -> ReviewedRuntime {
+        let capturedClient = client
+        let capturedReader = resourceReader ?? ContainerResourceReader(cli: capturedClient, nativeAllowed: cliPath == nil)
+        return .init(client: capturedClient, reader: capturedReader, epoch: clientEpoch)
+    }
 
     func execute(_ request: CommandRequest, title: String, reviewedRuntime: ReviewedRuntime) async throws -> CommandResult {
         guard reviewedRuntime.epoch == clientEpoch else { throw RuntimeOperationError.runtimeChanged }
         return try await execute(request, title: title, using: reviewedRuntime.client)
+    }
+
+    /// Revalidates reviewed resource instances under the mutation lease before creating Activity or dispatching a command.
+    @discardableResult
+    func executeReviewedResourceAction(
+        _ request: CommandRequest,
+        title: String,
+        section: ContainerSection,
+        resources: [ResourceSummary],
+        reviewedRuntime: ReviewedRuntime
+    ) async throws -> CommandResult {
+        guard reviewedRuntime.epoch == clientEpoch else { throw RuntimeOperationError.runtimeChanged }
+        do { try Task.checkCancellation() } catch { throw ResourceActionPreflightError.cancelled }
+        let lease = try runtimeOperations.beginCommand(request)
+        defer { runtimeOperations.endCommand(lease) }
+        guard reviewedRuntime.epoch == clientEpoch else { throw RuntimeOperationError.runtimeChanged }
+
+        let current: [ResourceSummary]
+        do {
+            current = try await reviewedRuntime.reader.list(section).value
+        } catch is CancellationError {
+            throw ResourceActionPreflightError.cancelled
+        } catch {
+            throw ResourceActionPreflightError.unverifiable
+        }
+        do { try Task.checkCancellation() } catch { throw ResourceActionPreflightError.cancelled }
+        guard reviewedRuntime.epoch == clientEpoch else { throw RuntimeOperationError.runtimeChanged }
+        guard Self.reviewedResources(resources, match: current) else { throw ResourceActionPreflightError.unverifiable }
+
+        let affected = monitoring.beginCommand(request, containers: snapshots[.containers]?.items ?? [])
+        var succeeded = false
+        defer {
+            if clientEpoch == reviewedRuntime.epoch { monitoring.finishCommand(request, affected: affected, succeeded: succeeded) }
+        }
+        let result = try await executeTracked(request, title: title, using: reviewedRuntime.client, cli: .apple,
+                                              canRetry: request.isSafeToRetry, allowCancellation: true)
+        succeeded = true
+        return result
+    }
+
+    private static func reviewedResources(_ reviewed: [ResourceSummary], match current: [ResourceSummary]) -> Bool {
+        for target in reviewed {
+            let matches = current.filter { $0.id == target.id }
+            guard matches.count == 1,
+                  let reviewedIdentity = target.instanceIdentity,
+                  let currentIdentity = matches[0].instanceIdentity,
+                  reviewedIdentity.matches(currentIdentity) else { return false }
+        }
+        return true
     }
 
     /// Retains full recreation inputs inside Core; the sheet receives only non-secret review fields.
