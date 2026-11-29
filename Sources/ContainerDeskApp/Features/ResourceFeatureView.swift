@@ -43,9 +43,9 @@ struct ResourceFeatureView: View {
     private var selectedDocker: DockerContainerTarget? {
         guard section == .containers, let id = focusedRowID, id.hasPrefix("docker/"),
               let inventory = store.dockerContainers.inventory,
-              let item = inventory.containers.first(where: { DockerContainerTarget.listID($0.id, on: inventory.endpoint) == id })
+              let item = inventory.containers.first(where: { DockerContainerTarget.listID($0.id, on: inventory.connection) == id })
         else { return nil }
-        let target = DockerContainerTarget(container: item, endpoint: inventory.endpoint)
+        let target = DockerContainerTarget(container: item, connection: inventory.connection)
         return ContainerListRow(docker: target).matches(state.query) ? target : nil
     }
     private var containerRows: [ContainerListRow] {
@@ -501,7 +501,7 @@ struct ResourceFeatureView: View {
     }
 
     private func showDockerRun() {
-        if let endpoint = store.dockerContainers.inventory?.endpoint { state.dockerSheet = .run(endpoint) }
+        if let connection = store.dockerContainers.inventory?.connection { state.dockerSheet = .run(connection) }
     }
 
     @ViewBuilder private var appleResourceMenu: some View {
