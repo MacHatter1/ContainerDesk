@@ -144,17 +144,24 @@ public enum ResourceJSONDecoder {
 
     private static func creationIdentity(_ value: Any?) -> ResourceInstanceIdentity? {
         if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            let referenceSeconds = number.doubleValue
+            let wholeReferenceSeconds = floor(referenceSeconds)
+            guard referenceSeconds.isFinite else { return nil }
+            // JSONEncoder writes a round-trippable number and drops unnecessary trailing
+            // zeros. A shorter spelling does not mean the native timestamp was rounded.
             let text = number.stringValue
-            let digits = fractionalDigits(in: text)
-            let nanos = number.doubleValue >= 0 ? fractionalNanoseconds(in: text) : nil
-            return makeCreationIdentity(unixSeconds: number.doubleValue + 978_307_200, fractionalDigits: digits, fractionalNanoseconds: nanos)
+            let decimalNanos = referenceSeconds >= 0 && !text.lowercased().contains("e")
+                ? fractionalNanoseconds(in: text) : nil
+            let nanos = decimalNanos ?? Int32(((referenceSeconds - wholeReferenceSeconds) * 1_000_000_000).rounded())
+            return makeCreationIdentity(unixSeconds: wholeReferenceSeconds + 978_307_200,
+                                        fractionalDigits: 9, fractionalNanoseconds: nanos)
         }
         guard let text = value as? String else { return nil }
         let fractional = text.contains(".")
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = fractional ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
         guard let date = formatter.date(from: text) else { return nil }
-        let digits = fractional ? min(fractionalDigitsInISO(text), 9) : 0
+        let digits = fractional ? fractionalDigits(in: text) : 0
         return makeCreationIdentity(unixSeconds: date.timeIntervalSince1970, fractionalDigits: digits, fractionalNanoseconds: fractional ? fractionalNanoseconds(in: text) : nil)
     }
 
@@ -173,11 +180,6 @@ public enum ResourceJSONDecoder {
         let suffix = number[number.index(after: dot)...]
         let digits = suffix.prefix { $0.isNumber }.count
         return min(digits, 9)
-    }
-
-    private static func fractionalDigitsInISO(_ value: String) -> Int {
-        guard let dot = value.firstIndex(of: ".") else { return 0 }
-        return value[value.index(after: dot)...].prefix { $0.isNumber }.count
     }
 
     private static func fractionalNanoseconds(in value: String) -> Int32? {

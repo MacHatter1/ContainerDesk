@@ -102,7 +102,18 @@ struct ResourceJSONDecoderTests {
             from: Data(#"[{"id":"container","configuration":{"creationDate":"2023-11-14T22:13:20.250Z"},"status":{"state":"stopped"}}]"#.utf8),
             section: .containers
         ).first)
-        #expect(numeric.matches(changedFraction))
+        let changedNative = try #require(ResourceJSONDecoder.summaries(
+            from: Data(#"[{"id":"container","configuration":{"creationDate":721692800.251}}]"#.utf8),
+            section: .containers
+        ).first?.instanceIdentity)
+        let wholeNative = try #require(ResourceJSONDecoder.summaries(
+            from: Data(#"[{"id":"container","configuration":{"creationDate":721692800}}]"#.utf8),
+            section: .containers
+        ).first?.instanceIdentity)
+        #expect(!numeric.matches(changedFraction))
+        #expect(!numeric.matches(changedNative))
+        #expect(!wholeNative.matches(changedNative))
+        #expect(wholeSecondISO.matches(changedNative))
         #expect(!fractionalISO.matches(changedFraction))
         #expect(containers.first?.state == "running")
         #expect(stoppedState.state == "stopped")
