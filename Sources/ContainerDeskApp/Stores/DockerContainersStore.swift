@@ -169,17 +169,17 @@ final class DockerContainersStore {
 
     func perform(_ action: DockerContainerAction, on container: DockerContainer,
                  connection: DockerEngineConnection, app: AppStore) async throws {
-        guard inventory?.connection == connection,
-              let latest = inventory?.containers.first(where: { $0.id == container.id }), latest.actions.contains(action) else {
-            throw RuntimeOperationError.runtimeChanged
-        }
-        try await mutate(action.request(for: container, on: connection.endpoint), connection: connection,
-                         title: "\(action.title) Docker container \(container.name)", app: app) {
-            guard let current = self.inventory, current.connection == connection,
-                  let latest = current.containers.first(where: { $0.id == container.id }), latest.actions.contains(action) else {
-                throw RuntimeOperationError.runtimeChanged
+        guard inventory?.connection == connection else { throw RuntimeOperationError.runtimeChanged }
+        func validateAction() throws {
+            guard let latest = inventory?.containers.first(where: { $0.id == container.id }),
+                  latest.actions.contains(action) else {
+                throw DockerContainerError("The container changed. Review its current state and try again.")
             }
         }
+        try validateAction()
+        _ = try await mutate(action.request(for: container, on: connection.endpoint), connection: connection,
+                             title: "\(action.title) Docker container \(container.name)", app: app,
+                             revalidate: validateAction)
     }
 
     func run(_ configuration: DockerRunConfiguration, connection: DockerEngineConnection, app: AppStore) async throws -> String {
