@@ -5,6 +5,42 @@ import Testing
 
 struct MLXStoreTests {
     @MainActor
+    @Test func trashReviewForwardsCapturedPathAndRejectsAfterManagedRootChanges() async throws {
+        let suiteName = "ContainerDeskTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MLXStoreTrash-\(UUID().uuidString)", isDirectory: true)
+        let rootB = root.appendingPathComponent("other", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelPath = root.appendingPathComponent("reviewed-model", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelPath, withIntermediateDirectories: true)
+        let record = MLXModelRecord(
+            id: "managed:owner/model", displayName: "Reviewed model", path: modelPath,
+            source: .appManagedDownload, repositoryID: "owner/model", diskBytes: 1, fileCount: 1
+        )
+        let service = TestMLXModelService(suspendInitialReads: false)
+        await service.setManagedTrashModel(record)
+        let store = MLXStore(service: service, defaults: defaults)
+        await store.updateManagedModelsDirectory(root)
+        try await waitUntil { store.models.first?.id == record.id }
+
+        let target = try store.makeTrashTarget(for: try #require(store.models.first))
+        #expect(target.path == modelPath.standardizedFileURL)
+        try await store.trash(target)
+        #expect(await service.recordedTrashTargets() == [target])
+
+        await store.updateManagedModelsDirectory(rootB)
+        do {
+            try await store.trash(target)
+            Issue.record("A review captured under the old managed root must be rejected.")
+        } catch {
+            #expect(error.localizedDescription.contains("Refresh the model list and review"))
+        }
+        #expect(await service.recordedTrashTargets() == [target])
+        await store.shutdown()
+    }
+
+    @MainActor
     @Test func delayedOldRefreshCannotReplaceNewConfiguration() async throws {
         let suiteName = "ContainerDeskTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -550,6 +586,8 @@ struct MLXStoreTests {
 private actor TestMLXModelService: MLXModelService {
     private var configuration = MLXConfiguration()
     private var hiddenModelManagedDirectory: URL?
+    private var managedTrashModel: MLXModelRecord?
+    private var trashTargets: [MLXManagedModelTrashTarget] = []
     private let suspendInitialReads: Bool
     private var capabilityCalls = 0
     private var listCalls = 0
@@ -584,6 +622,9 @@ private actor TestMLXModelService: MLXModelService {
         hiddenModelManagedDirectory = directory.standardizedFileURL
     }
 
+    func setManagedTrashModel(_ model: MLXModelRecord?) { managedTrashModel = model }
+    func recordedTrashTargets() -> [MLXManagedModelTrashTarget] { trashTargets }
+
     func capability() async -> MLXCapability {
         capabilityCalls += 1
         if suspendInitialReads, capabilityCalls == 1 {
@@ -605,6 +646,7 @@ private actor TestMLXModelService: MLXModelService {
             }
         }
         if configuration.managedModelsDirectory == hiddenModelManagedDirectory { return [] }
+        if let managedTrashModel { return [managedTrashModel] }
         return [model(id: configuration.executableOverride == nil ? "model" : "new-model")]
     }
 
@@ -662,7 +704,7 @@ private actor TestMLXModelService: MLXModelService {
         }
     }
 
-    func trashManagedModel(id: String) async throws { }
+    func trashManagedModel(_ target: MLXManagedModelTrashTarget) async throws { trashTargets.append(target) }
     func forgetImportedModel(at url: URL) async { }
 
     func chat(serverID: UUID, messages: [MLXChatMessage], options: MLXChatOptions) async -> AsyncThrowingStream<String, Error> {

@@ -12,7 +12,8 @@ struct ResourceActionOperationTests {
         for kind in [ResourceActionKind.start, .stop] {
             await fixture.client.reset()
             await operation.perform(review(kind, store: fixture.store, resources: [target]), using: fixture.store)
-            #expect(await fixture.client.requests() == [[kind.rawValue, "--", "--all"], ["list", "--all", "--format", "json"]])
+            #expect(await fixture.client.requests() == [[kind.rawValue, "--", "--all"]])
+            #expect(await fixture.client.listRequests().count == 2)
             #expect(operation.failure == nil)
             #expect(operation.notice?.message.contains("Reviewed Web") == true)
             #expect(operation.notice?.message.contains("--all") == true)
@@ -35,12 +36,13 @@ struct ResourceActionOperationTests {
         #expect(plan.confirmationMessage.contains("--all"))
         #expect(plan.progressMessage.contains("2"))
         await operation.perform(plan, using: fixture.store)
-        #expect(await fixture.client.requests() == [["stop", "--", "first", "--all"], ["list", "--all", "--format", "json"]])
+        #expect(await fixture.client.requests() == [["stop", "--", "first", "--all"]])
+        #expect(await fixture.client.listRequests().count == 2)
         #expect(operation.notice?.message.contains("2") == true)
 
         await fixture.client.reset(failing: "stop")
         await operation.perform(plan, using: fixture.store)
-        #expect(await fixture.client.requests() == [["stop", "--", "first", "--all"], ["list", "--all", "--format", "json"]])
+        #expect(await fixture.client.requests() == [["stop", "--", "first", "--all"]])
         #expect(operation.notice == nil)
         #expect(operation.failure?.contains("may already have stopped") == true)
         #expect(operation.failure?.contains("Command refused") == true)
@@ -52,14 +54,15 @@ struct ResourceActionOperationTests {
         let operation = ResourceActionOperation()
         let plan = review(.restart, store: fixture.store)
         await operation.perform(plan, using: fixture.store)
-        #expect(await fixture.client.requests() == [["stop", "--", "web"], ["start", "--", "web"], ["list", "--all", "--format", "json"]])
+        #expect(await fixture.client.requests() == [["stop", "--", "web"], ["start", "--", "web"]])
+        #expect(await fixture.client.listRequests().count == 3)
         #expect(operation.notice?.title == "Container Restarted")
         for failure in ["stop", "start"] {
             await fixture.client.reset(failing: failure)
             await operation.perform(plan, using: fixture.store)
             let mutations = await fixture.client.requests().filter { ["stop", "start"].contains($0.first ?? "") }
             #expect(mutations == (failure == "stop" ? [["stop", "--", "web"]] : [["stop", "--", "web"], ["start", "--", "web"]]))
-            #expect(await fixture.client.requests().last == ["list", "--all", "--format", "json"])
+            #expect(await fixture.client.listRequests().count == (failure == "stop" ? 2 : 3))
             #expect(operation.notice == nil)
             #expect(operation.failure?.contains("Command refused") == true)
             if failure == "start" { #expect(operation.failure?.contains("was stopped") == true) }
@@ -189,39 +192,233 @@ struct ResourceActionOperationTests {
         #expect(operation.notice?.title == "Container Stopped")
     }
 
-    @MainActor private func review(_ kind: ResourceActionKind, section: ContainerSection = .containers, store: AppStore, resources: [ResourceSummary] = [.init(id: "web", title: "Web")], archiveURL: URL? = nil) -> ResourceActionOperation.Review {
-        .init(kind: kind, section: section, resources: resources, runtime: store.captureReviewedRuntime(), archiveURL: archiveURL)
+    @MainActor @Test(arguments: [ContainerSection.containers, .images, .volumes, .networks, .machines])
+    func unchangedIdentityAllowsSelectedDelete(_ section: ContainerSection) async throws {
+        let fixture = try makeStore()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        let id = section == .images ? "demo:stable" : "resource"
+        let plan = review(.delete, section: section, store: fixture.store, resources: [.init(id: id, title: "Reviewed")])
+        await fixture.client.setListResponse(inventoryJSON(section: section, id: id, identity: plan.resources[0].instanceIdentity!), section: section)
+        await operation.perform(plan, using: fixture.store)
+        #expect(await fixture.client.requests().count == 1)
+        #expect(operation.failure == nil)
+        #expect(await fixture.client.listRequests().count == 2)
     }
 
-    @MainActor private func makeStore(holdFirst: Bool = false) throws -> (store: AppStore, client: ResourceActionTestClient, defaults: UserDefaults, suite: String) {
+    @MainActor @Test(arguments: [ContainerSection.containers, .images, .volumes, .networks, .machines])
+    func replacementIdentityRejectsSelectedDelete(_ section: ContainerSection) async throws {
+        let fixture = try makeStore()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        let id = section == .images ? "demo:stable" : "resource"
+        let plan = review(.delete, section: section, store: fixture.store, resources: [.init(id: id, title: "Reviewed")])
+        let changed: ResourceInstanceIdentity = section == .images
+            ? .imageDescriptorDigest("sha256:\(String(repeating: "e", count: 64))")
+            : .creationTime(seconds: 1_700_000_001, nanoseconds: 0, fractionalDigits: 0)
+        await fixture.client.setListResponse(inventoryJSON(section: section, id: id, identity: changed), section: section)
+        await operation.perform(plan, using: fixture.store)
+        #expect(await fixture.client.requests().isEmpty)
+        #expect(operation.failure?.contains("Refresh the list and review") == true)
+        #expect(fixture.store.operations.isEmpty)
+    }
+
+    @MainActor @Test func imageRetagWithSameARMVariantStillRejectsChangedIndex() async throws {
+        let fixture = try makeStore()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        let arm = String(repeating: "a", count: 64)
+        let target = ResourceSummary(id: "demo:stable", title: "demo", details: .init(platform: "linux/arm64", digest: "sha256:\(arm)"))
+        let plan = review(.delete, section: .images, store: fixture.store, resources: [target])
+        let json = "[{\"id\":\"demo:stable\",\"configuration\":{\"name\":\"demo:stable\",\"descriptor\":{\"digest\":\"sha256:\(String(repeating: "e", count: 64))\"}},\"variants\":[{\"digest\":\"sha256:\(arm)\",\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"}}]}]"
+        await fixture.client.setListResponse(json, section: .images)
+        await operation.perform(plan, using: fixture.store)
+        #expect(await fixture.client.requests().isEmpty)
+        #expect(operation.failure != nil)
+    }
+
+    @MainActor @Test func stopAllRejectsTheWholeBatchWhenOneMemberChanged() async throws {
+        let fixture = try makeStore()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        let plan = review(.stopAll, store: fixture.store, resources: [.init(id: "first", title: "First", state: "running"), .init(id: "second", title: "Second", state: "running")])
+        let json = """
+        [{"id":"first","configuration":{"name":"first","creationDate":"2023-11-14T22:13:20Z"}},
+         {"id":"second","configuration":{"name":"second","creationDate":"2023-11-14T22:13:21Z"}}]
+        """
+        await fixture.client.setListResponse(json, section: .containers)
+        await operation.perform(plan, using: fixture.store)
+        #expect(await fixture.client.requests().isEmpty)
+        #expect(operation.failure != nil)
+    }
+
+    @MainActor @Test func restartRevalidatesBeforeStartAndPreservesPartialResult() async throws {
+        let fixture = try makeStore()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        let plan = review(.restart, store: fixture.store)
+        let unchanged = inventoryJSON(section: .containers, id: "web", identity: plan.resources[0].instanceIdentity!)
+        let replacement = inventoryJSON(section: .containers, id: "web", identity: .creationTime(seconds: 1_700_000_001, nanoseconds: 0, fractionalDigits: 0))
+        await fixture.client.setListResponses([unchanged, replacement], section: .containers)
+        await operation.perform(plan, using: fixture.store)
+        #expect(await fixture.client.requests() == [["stop", "--", "web"]])
+        #expect(operation.failure?.contains("was stopped, but could not be started") == true)
+        #expect(operation.failure?.contains("Refresh the list and review") == true)
+        #expect(await fixture.client.listRequests().count == 3)
+    }
+
+    @MainActor @Test func missingDuplicateAndUnreadableFreshInventoriesRejectBeforeDispatch() async throws {
+        let fixture = try makeStore()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        let plan = review(.stop, store: fixture.store)
+        for json in ["[]", "[{\"id\":\"web\",\"configuration\":{\"creationDate\":721692800}},{\"id\":\"web\",\"configuration\":{\"creationDate\":721692800}}]", "not-json"] {
+            await fixture.client.reset()
+            await fixture.client.setListResponse(json, section: .containers)
+            await operation.perform(plan, using: fixture.store)
+            #expect(await fixture.client.requests().isEmpty)
+            #expect(operation.failure?.contains("Refresh the list and review") == true)
+            #expect(fixture.store.operations.isEmpty)
+        }
+    }
+
+    @MainActor @Test func failedFreshInventoryReadRejectsBeforeDispatch() async throws {
+        let fixture = try makeStore()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        await fixture.client.failList(section: .containers)
+        await operation.perform(review(.stop, store: fixture.store), using: fixture.store)
+        #expect(await fixture.client.requests().isEmpty)
+        #expect(operation.failure?.contains("Refresh the list and review") == true)
+        #expect(fixture.store.operations.isEmpty)
+    }
+
+    @MainActor @Test func runtimeChangeDuringFreshReadRejectsBeforeDispatch() async throws {
+        let fixture = try makeStore(holdList: true)
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        let plan = review(.stop, store: fixture.store)
+        let task = Task { await operation.perform(plan, using: fixture.store) }
+        await fixture.client.waitUntilListStarted()
+        fixture.store.cliPath = "/missing/changed-container-cli"
+        await fixture.client.releaseList()
+        await task.value
+        #expect(await fixture.client.requests().isEmpty)
+        #expect(operation.failure == RuntimeOperationError.runtimeChanged.localizedDescription)
+        #expect(fixture.store.operations.isEmpty)
+    }
+
+    @MainActor @Test func cancellationDuringFreshReadDoesNotDispatchOrRecordActivity() async throws {
+        let fixture = try makeStore(holdList: true)
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let operation = ResourceActionOperation()
+        let plan = review(.stop, store: fixture.store)
+        let task = Task { await operation.perform(plan, using: fixture.store) }
+        await fixture.client.waitUntilListStarted()
+        task.cancel()
+        await fixture.client.releaseList()
+        await task.value
+        #expect(await fixture.client.requests().isEmpty)
+        #expect(operation.failure?.contains("cancelled before") == true)
+        #expect(fixture.store.operations.isEmpty)
+    }
+
+    @MainActor private func review(_ kind: ResourceActionKind, section: ContainerSection = .containers, store: AppStore, resources: [ResourceSummary] = [.init(id: "web", title: "Web")], archiveURL: URL? = nil) -> ResourceActionOperation.Review {
+        let identity: ResourceInstanceIdentity = section == .images
+            ? .imageDescriptorDigest("sha256:\(String(repeating: "d", count: 64))")
+            : .creationTime(seconds: 1_700_000_000, nanoseconds: 0, fractionalDigits: 0)
+        let reviewed = resources.map { resource in
+            ResourceSummary(id: resource.id, title: resource.title, subtitle: resource.subtitle, state: resource.state, details: resource.details, instanceIdentity: resource.instanceIdentity ?? identity)
+        }
+        return .init(kind: kind, section: section, resources: reviewed, runtime: store.captureReviewedRuntime(), archiveURL: archiveURL)
+    }
+
+    @MainActor private func makeStore(holdFirst: Bool = false, holdList: Bool = false) throws -> (store: AppStore, client: ResourceActionTestClient, defaults: UserDefaults, suite: String) {
         let suite = "ResourceActionOperationTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         // Disable native reads; every resource refresh stays on this injected mock.
         defaults.set("/missing/container-cli", forKey: "containerDesk.cliPath")
-        let client = ResourceActionTestClient(holdFirst: holdFirst)
+        let client = ResourceActionTestClient(holdFirst: holdFirst, holdList: holdList)
         return (AppStore(client: client, defaults: defaults), client, defaults, suite)
+    }
+
+    private func inventoryJSON(section: ContainerSection, id: String, identity: ResourceInstanceIdentity) -> String {
+        let object: [String: Any]
+        switch identity {
+        case .imageDescriptorDigest(let digest):
+            object = ["id": id, "configuration": ["name": id, "descriptor": ["digest": digest]]]
+        case .creationTime(let seconds, let nanos, _):
+            let referenceDate = Double(seconds) + Double(nanos) / 1_000_000_000 - 978_307_200
+            if section == .machines {
+                object = ["id": id, "createdDate": referenceDate]
+            } else {
+                object = ["id": id, "configuration": ["name": id, "creationDate": referenceDate]]
+            }
+        }
+        let data = try! JSONSerialization.data(withJSONObject: [object])
+        return String(decoding: data, as: UTF8.self)
     }
 }
 
 private actor ResourceActionTestClient: ContainerClient {
     private let holdFirst: Bool
+    private let holdList: Bool
     private var recorded: [[String]] = []
     private var failing: String?
+    private var listResponses: [ContainerSection: String] = [:]
+    private var scriptedLists: [ContainerSection: [String]] = [:]
+    private var failingLists = Set<ContainerSection>()
+    private var holdWasConsumed = false
+    private var listHoldWasConsumed = false
+    private var listStarted = false
     private var startedWaiter: CheckedContinuation<Void, Never>?
     private var releaseWaiter: CheckedContinuation<Void, Never>?
+    private var listStartedWaiter: CheckedContinuation<Void, Never>?
+    private var releaseListWaiter: CheckedContinuation<Void, Never>?
 
-    init(holdFirst: Bool) { self.holdFirst = holdFirst }
-    func requests() -> [[String]] { recorded }
-    func reset(failing: String? = nil) { recorded = []; self.failing = failing }
+    init(holdFirst: Bool, holdList: Bool = false) { self.holdFirst = holdFirst; self.holdList = holdList }
+    func requests() -> [[String]] { recorded.filter { !Self.isList($0) } }
+    func allRequests() -> [[String]] { recorded }
+    func listRequests() -> [[String]] { recorded.filter(Self.isList) }
+    func setListResponse(_ response: String, section: ContainerSection) { listResponses[section] = response }
+    func setListResponses(_ responses: [String], section: ContainerSection) { scriptedLists[section] = responses }
+    func failList(section: ContainerSection) { failingLists.insert(section) }
+    func reset(failing: String? = nil) { recorded = []; self.failing = failing; holdWasConsumed = false }
     func waitUntilStarted() async {
-        if !recorded.isEmpty { return }
+        if holdWasConsumed { return }
         await withCheckedContinuation { startedWaiter = $0 }
     }
     func release() { releaseWaiter?.resume(); releaseWaiter = nil }
+    func waitUntilListStarted() async {
+        if listStarted { return }
+        await withCheckedContinuation { listStartedWaiter = $0 }
+    }
+    func releaseList() { releaseListWaiter?.resume(); releaseListWaiter = nil }
 
     func run(_ request: CommandRequest) async throws -> CommandResult {
         recorded.append(request.arguments)
-        if recorded.count == 1 {
+        if Self.isList(request.arguments) {
+            let section = Self.section(for: request.arguments)
+            if failingLists.contains(section) { throw TestResourceListError.failed }
+            if holdList && !listHoldWasConsumed {
+                listHoldWasConsumed = true
+                listStarted = true
+                listStartedWaiter?.resume()
+                listStartedWaiter = nil
+                await withCheckedContinuation { releaseListWaiter = $0 }
+                try Task.checkCancellation()
+            }
+            let response: String
+            if var queued = scriptedLists[section], !queued.isEmpty {
+                response = queued.removeFirst()
+                scriptedLists[section] = queued
+            } else {
+                response = listResponses[section] ?? Self.defaultList(section)
+            }
+            return CommandResult(standardOutput: response, standardError: "", exitCode: 0, terminationReason: .exit, duration: .zero)
+        }
+        if !holdWasConsumed {
+            holdWasConsumed = true
             startedWaiter?.resume()
             startedWaiter = nil
             if holdFirst { await withCheckedContinuation { releaseWaiter = $0 } }
@@ -233,4 +430,36 @@ private actor ResourceActionTestClient: ContainerClient {
     nonisolated func stream(_ request: CommandRequest) -> AsyncThrowingStream<CommandEvent, Error> {
         AsyncThrowingStream { $0.finish() }
     }
+
+    private static func isList(_ args: [String]) -> Bool {
+        args.first == "list" || (args.count > 1 && ["image", "volume", "network", "machine", "registry"].contains(args[0]) && args[1] == "list")
+    }
+
+    private static func section(for args: [String]) -> ContainerSection {
+        if args.first == "list" { return .containers }
+        return switch args.first {
+        case "image": .images
+        case "volume": .volumes
+        case "network": .networks
+        case "machine": .machines
+        default: .registries
+        }
+    }
+
+    private static func defaultList(_ section: ContainerSection) -> String {
+        let ids: [String]
+        switch section {
+        case .containers: ids = ["web", "first", "--all", " --force "]
+        case .images: ids = ["--all", " --force ", "redis:7.2.4-alpine"]
+        case .volumes, .networks, .machines: ids = [" --force "]
+        default: ids = []
+        }
+        if section == .images {
+            let digest = "sha256:\(String(repeating: "d", count: 64))"
+            return "[" + ids.map { "{\"id\":\"\($0)\",\"configuration\":{\"name\":\"\($0)\",\"descriptor\":{\"digest\":\"\(digest)\"}}}" }.joined(separator: ",") + "]"
+        }
+        return "[" + ids.map { "{\"id\":\"\($0)\",\"configuration\":{\"name\":\"\($0)\",\"creationDate\":721692800},\"createdDate\":\"2023-11-14T22:13:20Z\"}" }.joined(separator: ",") + "]"
+    }
 }
+
+private enum TestResourceListError: Error { case failed }

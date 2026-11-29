@@ -113,13 +113,13 @@ struct ContentView: View {
             store.setWindowActive(sceneID, active: phase != .background)
         }
         .onChange(of: selectedRawValue) { _, rawValue in
-            store.setVisibleSection(ContainerSection(rawValue: rawValue), for: sceneID)
+            store.setVisibleSection(ContainerSection(rawValue: rawValue) ?? .containers, for: sceneID)
         }
         .onChange(of: store.limitsOperationContainerID) { _, target in
             if target != nil { resourceStates.terminateTerminalSessions() }
         }
         .task {
-            store.setVisibleSection(ContainerSection(rawValue: selectedRawValue), for: sceneID)
+            store.setVisibleSection(ContainerSection(rawValue: selectedRawValue) ?? .containers, for: sceneID)
             store.setWindowActive(sceneID, active: true)
         }
         .task {

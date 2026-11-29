@@ -2,9 +2,20 @@ import ContainerDeskCore
 import Foundation
 import Observation
 
+enum ResourceActionPreflightError: LocalizedError {
+    case unverifiable, cancelled
+    var errorDescription: String? {
+        switch self {
+        case .unverifiable: "The reviewed resource could not be verified. Refresh the list and review this action again."
+        case .cancelled: "The action was cancelled before the reviewed resource could be verified."
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class AppStore {
+    let dockerContainers: DockerContainersStore
     let cleanupStore = CleanupStore()
     let pluginLibrary: PluginLibraryStore
     let kubernetesOperations = KubernetesOperationStore()
@@ -177,7 +188,9 @@ public final class AppStore {
     private static let legacyStatsWindowID = "__containerDesk_legacy_stats_target__"
     private let listSections: [ContainerSection] = [.containers, .images, .volumes, .networks, .registries, .machines]
 
-    public init(client: (any ContainerClient)? = nil, defaults: UserDefaults = .standard, stackRepository: ManagedStackRepository = .init()) {
+    public init(client: (any ContainerClient)? = nil, defaults: UserDefaults = .standard, stackRepository: ManagedStackRepository = .init(),
+                dockerClient: any ContainerClient = ProcessContainerClient(resolver: .init(cli: .docker))) {
+        self.dockerContainers = DockerContainersStore(client: dockerClient)
         self.environmentProfiles = EnvironmentProfilesStore()
         self.defaults = defaults
         self.pluginLibrary = PluginLibraryStore(defaults: defaults)
@@ -200,14 +213,68 @@ public final class AppStore {
 
     struct ReviewedRuntime {
         fileprivate let client: any ContainerClient
+        fileprivate let reader: ContainerResourceReader
         fileprivate let epoch: Int
     }
 
-    func captureReviewedRuntime() -> ReviewedRuntime { .init(client: client, epoch: clientEpoch) }
+    func captureReviewedRuntime() -> ReviewedRuntime {
+        let capturedClient = client
+        let capturedReader = resourceReader ?? ContainerResourceReader(cli: capturedClient, nativeAllowed: cliPath == nil)
+        return .init(client: capturedClient, reader: capturedReader, epoch: clientEpoch)
+    }
 
     func execute(_ request: CommandRequest, title: String, reviewedRuntime: ReviewedRuntime) async throws -> CommandResult {
         guard reviewedRuntime.epoch == clientEpoch else { throw RuntimeOperationError.runtimeChanged }
         return try await execute(request, title: title, using: reviewedRuntime.client)
+    }
+
+    /// Revalidates reviewed resource instances under the mutation lease before creating Activity or dispatching a command.
+    @discardableResult
+    func executeReviewedResourceAction(
+        _ request: CommandRequest,
+        title: String,
+        section: ContainerSection,
+        resources: [ResourceSummary],
+        reviewedRuntime: ReviewedRuntime
+    ) async throws -> CommandResult {
+        guard reviewedRuntime.epoch == clientEpoch else { throw RuntimeOperationError.runtimeChanged }
+        do { try Task.checkCancellation() } catch { throw ResourceActionPreflightError.cancelled }
+        let lease = try runtimeOperations.beginCommand(request)
+        defer { runtimeOperations.endCommand(lease) }
+        guard reviewedRuntime.epoch == clientEpoch else { throw RuntimeOperationError.runtimeChanged }
+
+        let current: [ResourceSummary]
+        do {
+            current = try await reviewedRuntime.reader.list(section).value
+        } catch is CancellationError {
+            throw ResourceActionPreflightError.cancelled
+        } catch {
+            throw ResourceActionPreflightError.unverifiable
+        }
+        do { try Task.checkCancellation() } catch { throw ResourceActionPreflightError.cancelled }
+        guard reviewedRuntime.epoch == clientEpoch else { throw RuntimeOperationError.runtimeChanged }
+        guard Self.reviewedResources(resources, match: current) else { throw ResourceActionPreflightError.unverifiable }
+
+        let affected = monitoring.beginCommand(request, containers: snapshots[.containers]?.items ?? [])
+        var succeeded = false
+        defer {
+            if clientEpoch == reviewedRuntime.epoch { monitoring.finishCommand(request, affected: affected, succeeded: succeeded) }
+        }
+        let result = try await executeTracked(request, title: title, using: reviewedRuntime.client, cli: .apple,
+                                              canRetry: request.isSafeToRetry, allowCancellation: true)
+        succeeded = true
+        return result
+    }
+
+    private static func reviewedResources(_ reviewed: [ResourceSummary], match current: [ResourceSummary]) -> Bool {
+        for target in reviewed {
+            let matches = current.filter { $0.id == target.id }
+            guard matches.count == 1,
+                  let reviewedIdentity = target.instanceIdentity,
+                  let currentIdentity = matches[0].instanceIdentity,
+                  reviewedIdentity.matches(currentIdentity) else { return false }
+        }
+        return true
     }
 
     /// Retains full recreation inputs inside Core; the sheet receives only non-secret review fields.
@@ -348,8 +415,25 @@ public final class AppStore {
         defer { runtimeOperations.endCommand(lease) }
         let commandEpoch = clientEpoch
         let affected = monitoring.beginCommand(request, containers: snapshots[.containers]?.items ?? [])
-        let canRetry = allowRetry && request.isSafeToRetry
-        var record = OperationRecord(title: title, commandPreview: request.preview, canRetry: canRetry, canCancel: allowCancellation)
+        var succeeded = false
+        defer {
+            if clientEpoch == commandEpoch { monitoring.finishCommand(request, affected: affected, succeeded: succeeded) }
+        }
+        let result = try await executeTracked(request, title: title, using: requestClient, cli: .apple,
+                                              canRetry: allowRetry && request.isSafeToRetry, allowCancellation: allowCancellation)
+        succeeded = true
+        return result
+    }
+
+    func executeDocker(_ request: CommandRequest, title: String, using client: any ContainerClient) async throws -> CommandResult {
+        try await executeTracked(request, title: title, using: client, cli: .docker, canRetry: false, allowCancellation: true)
+    }
+
+    private func executeTracked(_ request: CommandRequest, title: String, using requestClient: any ContainerClient,
+                                cli: ContainerCLI, canRetry: Bool, allowCancellation: Bool) async throws -> CommandResult {
+        try Task.checkCancellation()
+        guard !isShuttingDown else { throw RuntimeOperationError.shuttingDown }
+        var record = OperationRecord(title: title, commandPreview: request.preview(for: cli), canRetry: canRetry, canCancel: allowCancellation)
         defer { ownedCommandTasks[record.id] = nil }
         operations.insert(record, at: 0)
         if canRetry { retryRequests[record.id] = request }
@@ -363,7 +447,6 @@ public final class AppStore {
             }
             operationCancellers[record.id] = nil
             let wasCancelled = (allowCancellation && Task.isCancelled) || operations.first(where: { $0.id == record.id })?.state == .cancelled
-            if clientEpoch == commandEpoch { monitoring.finishCommand(request, affected: affected, succeeded: result.succeeded && !wasCancelled) }
             record.finishedAt = .now
             record.exitCode = result.exitCode
             if wasCancelled {
@@ -380,7 +463,6 @@ public final class AppStore {
             retryRequests[record.id] = nil
             return result
         } catch {
-            if clientEpoch == commandEpoch { monitoring.finishCommand(request, affected: affected, succeeded: false) }
             operationCancellers[record.id] = nil
             let wasCancelled = (allowCancellation && Task.isCancelled) || operations.first(where: { $0.id == record.id })?.state == .cancelled
             if allowCancellation && Task.isCancelled {
@@ -569,6 +651,14 @@ public final class AppStore {
         return try await execute(request, title: "Retry: \(original.title)")
     }
 
+    /// The Containers browser publishes each engine's inventory as soon as that read finishes.
+    func refreshContainerList(force: Bool = false) async {
+        guard !isShuttingDown else { return }
+        async let apple: Void = refresh(.containers, force: force)
+        async let docker: Void = dockerContainers.refresh(force: force)
+        _ = await (apple, docker)
+    }
+
     /// A read-only refresh; sensitive JSON stays transient and is reduced to curated identifiers and labels.
     public func refresh(_ section: ContainerSection, force: Bool = false) async {
         await refresh(section, minimumGeneration: force ? (refreshGenerations[section] ?? 0) + 1 : nil, epoch: clientEpoch)
@@ -656,7 +746,8 @@ public final class AppStore {
 
     public func refreshAll() async {
         await withTaskGroup(of: Void.self) { group in
-            for section in listSections { group.addTask { await self.refresh(section, force: true) } }
+            for section in listSections where section != .containers { group.addTask { await self.refresh(section, force: true) } }
+            group.addTask { await self.refreshContainerList(force: true) }
         }
         await refreshSystemVersion()
         if lastCapabilitiesRefresh.map({ Date.now.timeIntervalSince($0) >= 60 }) ?? true { await refreshCapabilities() }
@@ -694,7 +785,8 @@ public final class AppStore {
             resourcePollingTokens[section] = token
             resourcePollingTasks[section] = Task { [weak self] in
                 guard let self else { return }
-                await refresh(section)
+                if section == .containers && selectedSections.contains(.containers) { await refreshContainerList() }
+                else { await refresh(section) }
                 if resourcePollingTokens[section] == token {
                     resourcePollingTasks[section] = nil
                     resourcePollingTokens[section] = nil

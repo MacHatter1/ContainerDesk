@@ -142,13 +142,25 @@ final class ResourceActionOperation {
             for arguments in commands {
                 try Task.checkCancellation()
                 do {
-                    let result = try await store.execute(CommandRequest(arguments: arguments), title: review.title, reviewedRuntime: review.runtime)
+                    let request = CommandRequest(arguments: arguments)
+                    let result: CommandResult
+                    if Self.requiresInstanceRevalidation(review) {
+                        result = try await store.executeReviewedResourceAction(
+                            request,
+                            title: review.title,
+                            section: review.section,
+                            resources: review.resources,
+                            reviewedRuntime: review.runtime
+                        )
+                    } else {
+                        result = try await store.execute(request, title: review.title, reviewedRuntime: review.runtime)
+                    }
                     attemptedMutation = true
                     guard result.succeeded else { throw FeatureCommandError(result: result) }
                     completedPhases += 1
                 } catch {
-                    // Runtime and limits guards reject before the CLI is called.
-                    if !(error is RuntimeOperationError) { attemptedMutation = true }
+                    // Runtime admission and resource preflight reject before command dispatch.
+                    if !(error is RuntimeOperationError) && !(error is ResourceActionPreflightError) { attemptedMutation = true }
                     throw error
                 }
             }
@@ -190,5 +202,9 @@ final class ResourceActionOperation {
         }
         let title = review.kind == .stopAll ? "Containers Stopped" : [.load, .save].contains(review.kind) ? "Image Archive \(action)" : "\(review.resourceType) \(action)"
         return FeatureNotice(title: title, message: "\(action) \(subject).")
+    }
+
+    private static func requiresInstanceRevalidation(_ review: Review) -> Bool {
+        [.start, .stop, .restart, .stopAll, .delete].contains(review.kind)
     }
 }

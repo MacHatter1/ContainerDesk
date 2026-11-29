@@ -101,7 +101,7 @@ private actor ActivityUnusedMLXService: MLXModelService {
     func stopServer(id: UUID) {}
     func serverEvents(id: UUID) -> AsyncStream<MLXServerEvent> { AsyncStream { $0.finish() } }
     func ownedServers() -> [MLXServerSession] { [] }
-    func trashManagedModel(id: String) {}
+    func trashManagedModel(_ target: MLXManagedModelTrashTarget) {}
     func forgetImportedModel(at url: URL) {}
     func chat(serverID: UUID, messages: [MLXChatMessage], options: MLXChatOptions) -> AsyncThrowingStream<String, Error> { AsyncThrowingStream { $0.finish() } }
     func stopAllOwnedServers() {}

@@ -2,9 +2,9 @@
 
 # ContainerDesk
 
-**A native macOS workspace for Apple’s `container` runtime.**
+**A native macOS workspace for Apple containers and Docker containers.**
 
-Browse, run, build, inspect and clean up Linux containers on your Mac with live resource gauges, a built-in terminal and an optional local AI playground, while Apple’s `container` CLI stays the runtime authority.
+Browse, run, build, inspect and clean up Apple containers with live resource gauges and a built-in terminal. Manage your Docker containers from the same window using your existing Docker CLI and context.
 
 [![macOS 26+](https://img.shields.io/badge/macOS-26%2B-000000?logo=apple&logoColor=white)](#requirements)
 [![Apple silicon](https://img.shields.io/badge/Apple%20silicon-required-555555)](#requirements)
@@ -28,8 +28,8 @@ Browse, run, build, inspect and clean up Linux containers on your Mac with live 
 ## Why ContainerDesk
 
 - **One native window for the whole runtime.** Containers, images, volumes, networks, registries, machines, builds, Compose, Kubernetes, system services and cleanup, in searchable SwiftUI tables with inline details.
-- **Live, at a glance.** Every container shows CPU and memory against its configured limits. Gauges turn amber at 70% and red at 90%.
-- **The CLI stays in charge.** Manage your existing Apple container runtime with action previews and a record in Activity.
+- **Live, at a glance.** Apple containers show CPU and memory against their configured limits. Gauges turn amber at 70% and red at 90%.
+- **The CLI stays in charge.** Manage your existing Apple and Docker containers with action previews and a record in Activity.
 - **Safe by default.** Destructive actions are confirmed and scoped, secrets are redacted from previews and output, and Cleanup never runs bulk prune commands.
 - **Local AI built in.** Discover MLX models, serve one on `127.0.0.1`, and chat with it. Conversations stay in memory on your Mac.
 
@@ -66,7 +66,13 @@ Browse, run, build, inspect and clean up Linux containers on your Mac with live 
 
 ## Features
 
-### Resources
+### Docker containers
+
+Open **Resources → Containers** to see your existing Apple and Docker containers together. Rows from your active Docker endpoint have a **Docker** label. Search for a name, image or ID, or enter `Docker` to find Docker rows. Select one to see its ports and networks, read the last 200 log lines, or start, stop, restart, pause, resume or remove the container. Removing a stopped container deletes its writable layer.
+
+Choose **Run Container → Run Docker Container…** to launch an image with an optional name, published ports and command. Docker pulls the image if needed. The Docker status at the bottom of the table shows the current endpoint or connection error. Docker commands appear in **Activity**.
+
+### Apple container resources
 
 - Browse containers, images, volumes, networks, registries and machines in searchable native tables with inline resource details. Containers show live CPU and memory usage against configured capacity.
 - Run containers in the background, stream logs, inspect redacted metadata, open an interactive terminal, monitor stats, and copy or export files.
@@ -113,12 +119,13 @@ Saved membership is local to ContainerDesk and separated by the configured CLI r
 ## Requirements
 
 - Apple silicon Mac running macOS 26 or later.
-- Apple `container` CLI 1.5.0 or compatible release, plus its local system service.
+- For Apple containers, Apple `container` CLI 1.5.0 or a compatible release and its local system service.
+- For Docker containers, a Docker CLI and a reachable Docker engine. ContainerDesk finds `docker` on the app’s inherited `PATH`, in Homebrew, in `~/.docker/bin`, or inside `/Applications/Docker.app`. It uses your active Docker context and honors inherited `DOCKER_CONTEXT` and `DOCKER_HOST` settings.
 - Optional local MLX support requires Apple silicon and an existing Python environment with MLX-LM **0.32.2** and Hugging Face Hub installed. The app verifies this exact MLX-LM version and the required local server options; other versions are not currently supported. Install Python and MLX-LM separately; model downloads are always an explicit action in the app. See **MLX setup** under [Safety and data handling](#safety-and-data-handling).
 
 ## Getting started
 
-1. Install Apple’s [`container`](https://github.com/apple/container) CLI (from its [releases page](https://github.com/apple/container/releases) or Homebrew) and start its system service:
+1. Start the runtime you want to use. For Docker, start Docker Desktop or connect your Docker CLI to an engine and check that `docker ps -a` works. For Apple containers, install Apple’s [`container`](https://github.com/apple/container) CLI and start its system service:
 
    ```sh
    container system start
@@ -134,7 +141,7 @@ Saved membership is local to ContainerDesk and separated by the configured CLI r
 
 The script builds `dist/ContainerDesk.app` and opens it. You can then move the app to Applications.
 
-The app discovers the Homebrew CLI from standard install paths and inherited `PATH`. If it cannot find the executable, open **ContainerDesk → Settings** and select it.
+The app discovers the Apple CLI from standard install paths and inherited `PATH`. You can also select the Apple CLI in **ContainerDesk → Settings**.
 
 ### macOS Gatekeeper
 

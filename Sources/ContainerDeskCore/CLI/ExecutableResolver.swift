@@ -1,9 +1,18 @@
 import Foundation
 
+public enum ContainerCLI: String, Sendable {
+    case apple = "container"
+    case docker
+}
+
 public struct ExecutableResolver: Sendable {
     public var overridePath: String?
+    public let cli: ContainerCLI
 
-    public init(overridePath: String? = nil) { self.overridePath = overridePath }
+    public init(overridePath: String? = nil, cli: ContainerCLI = .apple) {
+        self.overridePath = overridePath
+        self.cli = cli
+    }
 
     public func resolve(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
         if let overridePath, !overridePath.isEmpty {
@@ -14,11 +23,22 @@ public struct ExecutableResolver: Sendable {
             return URL(fileURLWithPath: overridePath)
         }
 
-        var candidates: [String] = []
-        candidates += ["/opt/homebrew/bin/container", "/usr/local/bin/container"]
-        candidates += (environment["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-            .split(separator: ":").filter { $0.hasPrefix("/") }.map { String($0) + "/container" }
-        for path in candidates {
+        let pathDirectories = (environment["PATH"] ?? "/usr/bin:/bin").split(separator: ":")
+            .filter { $0.hasPrefix("/") }.map(String.init)
+        let homebrew = ["/opt/homebrew/bin", "/usr/local/bin"]
+        let directories: [String]
+        switch cli {
+        case .apple:
+            directories = homebrew + pathDirectories
+        case .docker:
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            directories = pathDirectories + homebrew + [
+                home.appendingPathComponent(".docker/bin").path,
+                "/Applications/Docker.app/Contents/Resources/bin"
+            ]
+        }
+        for directory in directories {
+            let path = URL(fileURLWithPath: directory).appendingPathComponent(cli.rawValue).path
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue,
                   FileManager.default.isExecutableFile(atPath: path) else { continue }

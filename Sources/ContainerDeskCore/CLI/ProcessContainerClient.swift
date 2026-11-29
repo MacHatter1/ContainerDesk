@@ -17,7 +17,16 @@ public struct ProcessContainerClient: ContainerClient {
     }
 
     public func launch(_ request: CommandRequest) throws -> ManagedProcessExecution {
-        guard let executable = resolver.resolve() else { throw ContainerClientError.executableNotFound }
+        guard let executable = resolver.resolve() else {
+            throw resolver.cli == .docker ? ContainerClientError.dockerExecutableNotFound : .executableNotFound
+        }
+        var request = request
+        if resolver.cli == .docker {
+            // Finder-launched apps also need Docker's sibling credential helpers when pulling an image.
+            let directory = executable.deletingLastPathComponent().path
+            let path = ExecutableResolver.normalizedEnvironment(additional: request.environment)["PATH"] ?? ""
+            request.environment["PATH"] = directory + ":" + path
+        }
         return try ProcessExecutableClient(executableURL: executable).launch(request)
     }
 }

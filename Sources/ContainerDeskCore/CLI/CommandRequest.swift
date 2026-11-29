@@ -43,7 +43,9 @@ public struct CommandRequest: Sendable {
         self.timeout = timeout
     }
 
-    public var preview: String {
+    public var preview: String { preview(for: .apple) }
+
+    public func preview(for cli: ContainerCLI) -> String {
         var safeArguments = arguments
         for substitution in CredentialArguments.substitutions(in: arguments.map(Optional.some)) {
             safeArguments[substitution.index] = substitution.replacement
@@ -56,7 +58,7 @@ public struct CommandRequest: Sendable {
                 }
             }
         }
-        let command = (["container"] + safeArguments.map(redact)).map(Self.quoteForDisplay).joined(separator: " ")
+        let command = ([cli.rawValue] + safeArguments.map(redact)).map(Self.quoteForDisplay).joined(separator: " ")
         return command
     }
 

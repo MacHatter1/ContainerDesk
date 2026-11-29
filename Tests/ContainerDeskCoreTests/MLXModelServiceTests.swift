@@ -4,6 +4,96 @@ import Testing
 
 @Suite(.serialized)
 struct MLXModelServiceTests {
+    @Test func trashMovesOnlyTheReviewedCopyAndAllowsPartialOwnedModels() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rootA = root.appendingPathComponent("managed-a", isDirectory: true)
+        let rootB = root.appendingPathComponent("managed-b", isDirectory: true)
+        let readyPathA = try makeManagedModel(repositoryID: "owner/shared", root: rootA)
+        let readyPathB = try makeManagedModel(repositoryID: "owner/shared", root: rootB)
+        let partialPath = try makeManagedModel(repositoryID: "owner/partial", root: rootB, complete: false)
+        let moves = TrashMoveRecorder()
+        let service = DefaultMLXModelService(
+            configuration: MLXConfiguration(managedModelsDirectory: rootA),
+            environment: [:],
+            catalogScanner: DefaultMLXModelCatalogScanner(),
+            moveManagedModelToTrash: { try moves.recordAndRemove($0) }
+        )
+
+        let modelA = try #require(try await service.listLocalModels().first(where: { $0.repositoryID == "owner/shared" }))
+        let targetA = MLXManagedModelTrashTarget(modelID: modelA.id, repositoryID: "owner/shared", path: modelA.path, managedRoot: rootA)
+        await service.configure(MLXConfiguration(managedModelsDirectory: rootB))
+        do {
+            try await service.trashManagedModel(targetA)
+            Issue.record("A review for root A must not authorize a move from root B.")
+        } catch {
+            #expect(error.localizedDescription.contains("managed model folder changed"))
+        }
+        #expect(moves.paths().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: readyPathA.path))
+        #expect(FileManager.default.fileExists(atPath: readyPathB.path))
+
+        let modelsB = try await service.listLocalModels()
+        let modelB = try #require(modelsB.first(where: { $0.repositoryID == "owner/shared" }))
+        let targetB = MLXManagedModelTrashTarget(modelID: modelB.id, repositoryID: "owner/shared", path: modelB.path, managedRoot: rootB)
+        try await service.trashManagedModel(targetB)
+        #expect(moves.paths() == [readyPathB.standardizedFileURL])
+        #expect(FileManager.default.fileExists(atPath: readyPathA.path))
+        #expect(!FileManager.default.fileExists(atPath: readyPathB.path))
+
+        let partial = try #require(try await service.listLocalModels().first(where: { $0.repositoryID == "owner/partial" }))
+        #expect(!partial.isReady)
+        let partialTarget = MLXManagedModelTrashTarget(modelID: partial.id, repositoryID: "owner/partial", path: partial.path, managedRoot: rootB)
+        try await service.trashManagedModel(partialTarget)
+        #expect(moves.paths() == [readyPathB.standardizedFileURL, partialPath.standardizedFileURL])
+        #expect(!FileManager.default.fileExists(atPath: partialPath.path))
+        await service.shutdown()
+    }
+
+    @Test func trashRejectsMismatchedMissingUnownedAndActiveTargetsWithoutMoving() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let managed = root.appendingPathComponent("managed", isDirectory: true)
+        let readyPath = try makeManagedModel(repositoryID: "owner/ready", root: managed)
+        let unownedPath = try makeUnownedModel(root: managed)
+        let moves = TrashMoveRecorder()
+        let service = DefaultMLXModelService(
+            configuration: MLXConfiguration(managedModelsDirectory: managed),
+            environment: ["PATH": ""],
+            capabilityProbe: FixedCapabilityProbe(executable: root.appendingPathComponent("mlx_lm"), python: root.appendingPathComponent("python")),
+            processFactory: TestProcessFactory(behavior: .holdServer, managedDirectory: managed),
+            catalogScanner: DefaultMLXModelCatalogScanner(),
+            moveManagedModelToTrash: { try moves.recordAndRemove($0) }
+        )
+        let model = try #require(try await service.listLocalModels().first(where: { $0.repositoryID == "owner/ready" }))
+        let validTarget = MLXManagedModelTrashTarget(modelID: model.id, repositoryID: "owner/ready", path: readyPath, managedRoot: managed)
+
+        let mismatchedTarget = MLXManagedModelTrashTarget(modelID: model.id, repositoryID: "owner/elsewhere", path: readyPath, managedRoot: managed)
+        do { try await service.trashManagedModel(mismatchedTarget); Issue.record("A repository mismatch must fail.") }
+        catch { #expect(error is MLXError) }
+
+        let missingPath = managed.appendingPathComponent("missing", isDirectory: true)
+        let missingTarget = MLXManagedModelTrashTarget(modelID: model.id, repositoryID: "owner/ready", path: missingPath, managedRoot: managed)
+        do { try await service.trashManagedModel(missingTarget); Issue.record("A missing path must fail.") }
+        catch { #expect(error is MLXError) }
+
+        let unownedTarget = MLXManagedModelTrashTarget(modelID: "managed:owner/unowned", repositoryID: "owner/unowned", path: unownedPath, managedRoot: managed)
+        do { try await service.trashManagedModel(unownedTarget); Issue.record("A folder without a manifest must fail.") }
+        catch { #expect(error is MLXError) }
+
+        let session = try await service.startServer(modelID: model.id, options: MLXServerOptions(port: 18_365))
+        try await waitUntilRunning(service, id: session.id)
+        do {
+            try await service.trashManagedModel(validTarget)
+            Issue.record("An active model server must prevent a Trash move.")
+        } catch {
+            #expect(error.localizedDescription.contains("Stop this model's local server"))
+        }
+        #expect(moves.paths().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: readyPath.path))
+        await service.shutdown()
+    }
+
     @Test func startsOnlyOwnedLoopbackServerAndReplaysReadyState() async throws {
         let fixture = try makeServiceFixture(processBehavior: .holdServer)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -540,10 +630,41 @@ struct MLXModelServiceTests {
         try Data(repeating: 1, count: 16).write(to: url.appendingPathComponent("model.safetensors"))
     }
 
+    private func makeManagedModel(repositoryID: String, root: URL, complete: Bool = true) throws -> URL {
+        let path = try MLXModelCatalog.managedPath(for: repositoryID, root: root)
+        try makeModel(at: path)
+        try MLXModelCatalog.writeManagedManifest(repositoryID: repositoryID, complete: complete, to: path, root: root)
+        return path
+    }
+
+    private func makeUnownedModel(root: URL) throws -> URL {
+        let path = root.appendingPathComponent("unowned", isDirectory: true)
+        try makeModel(at: path)
+        return path
+    }
+
     private func temporaryDirectory() -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ContainerDesk-mlx-service-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+}
+
+private final class TrashMoveRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var movedPaths: [URL] = []
+
+    func recordAndRemove(_ url: URL) throws {
+        lock.lock()
+        movedPaths.append(url.standardizedFileURL)
+        lock.unlock()
+        try FileManager.default.removeItem(at: url)
+    }
+
+    func paths() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return movedPaths
     }
 }
 

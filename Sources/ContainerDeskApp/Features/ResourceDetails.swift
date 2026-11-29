@@ -76,7 +76,7 @@ struct ResourceDetailPane: View {
         .onDisappear { cancelLoad(); cancelFollowLogs() }
         .task(id: "\(resource.id)-\(tab.rawValue)-\(detailState.followLogs)-\(isActive)") {
             guard isActive else { return }
-            if tab == .logs || tab == .inspect || tab == .files { await load() }
+            if tab == .logs || tab == .inspect { await load() }
         }
     }
 
@@ -135,7 +135,9 @@ struct ResourceDetailPane: View {
             } else if section == .machines {
                 Button("Stop", systemImage: "stop.fill", role: .destructive) { action(.stop) }.disabled(actionsUnavailable)
             }
-            Button { refreshTask?.cancel(); refreshTask = Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.help("Refresh details").accessibilityLabel("Refresh details").disabled(detailState.isLoading || tab == .terminal)
+            if tab != .files {
+                Button { refreshTask?.cancel(); refreshTask = Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.help("Refresh details").accessibilityLabel("Refresh details").disabled(detailState.isLoading || tab == .terminal)
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -440,7 +442,6 @@ struct ResourceDetailPane: View {
                 return
             }
             request = CommandRequest(arguments: inspection, captureLimit: 500_000, suppressOutputEvents: true)
-        case .files: request = CommandRequest(arguments: ["exec", resource.id, "ls", "-la", "/"], captureLimit: 500_000, suppressOutputEvents: true)
         default: detailState.isLoading = false; return
         }
         do {

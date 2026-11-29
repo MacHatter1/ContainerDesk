@@ -9,6 +9,10 @@ final class ResourceFeatureState {
     var selection = Set<String>()
     var focusedID: String?
     var sortOrder = [KeyPathComparator(\ResourceSummary.title)]
+    var containerSortOrder = [KeyPathComparator(\ContainerListRow.summary.title)]
+    var dockerSheet: DockerSheet?
+    var dockerReview: DockerActionReview?
+    var dockerError: String?
     var showingCreate = false
     var showingProfiles = false
     var initialImage = ""
@@ -33,6 +37,8 @@ final class ResourceFeatureState {
         initialImage = ""
         pendingAction = nil
         actionReview = nil
+        dockerReview = nil
+        dockerSheet = nil
         limitsTarget = nil
     }
 }

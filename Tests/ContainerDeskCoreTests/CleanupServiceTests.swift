@@ -4,6 +4,106 @@ import Testing
 
 @Suite("Container cleanup review")
 struct CleanupServiceTests {
+    @Test func incompleteMountsDisableVolumeCleanupAndWithholdTheirStoppedOwner() async throws {
+        let malformedMounts: [(String, [String: Any])] = [
+            ("missing type", [:]),
+            ("malformed type", ["type": "volume"]),
+            ("missing filesystem tag", ["type": [:]]),
+            ("malformed volume payload", ["type": ["volume": "not-an-object"]]),
+            ("empty volume name", ["type": ["volume": ["name": ""]]]),
+            ("wrong-type volume name", ["type": ["volume": ["name": 42]]]),
+            ("unknown mount kind", ["type": ["futurefs": [:]]]),
+            ("ambiguous mount kind", ["type": ["volume": ["name": "known-volume"], "tmpfs": [:]]])
+        ]
+
+        for (label, malformedMount) in malformedMounts {
+            var uncertainOwner = container("uncertain-owner", state: "stopped", image: "used:latest", volume: nil, network: "used-net")
+            var configuration = try #require(uncertainOwner["configuration"] as? [String: Any])
+            configuration["mounts"] = [
+                ["type": ["volume": ["name": "known-volume"]]],
+                malformedMount
+            ]
+            uncertainOwner["configuration"] = configuration
+
+            let client = ScriptedCleanupClient(fixtures: .complete(
+                containers: [uncertainOwner, container("unrelated-stopped", state: "stopped", image: "other:latest", volume: nil, network: "")],
+                images: [image("used:latest", digest: "sha256:" + String(repeating: "a", count: 64)),
+                         image("unused:latest", digest: "sha256:" + String(repeating: "b", count: 64))],
+                networks: [network("used-net"), network("unused-net")], volumes: [volume("unused-volume")]
+            ))
+            let result = await ContainerCleanupService(client: client).scan()
+
+            #expect(result.categoryFailures[.volumes] != nil, "\(label)")
+            #expect(result.categoryFailures[.containers] == nil, "\(label)")
+            #expect(result.categoryFailures[.images] == nil, "\(label)")
+            #expect(result.categoryFailures[.networks] == nil, "\(label)")
+            #expect(result.warnings.contains { $0.contains("volume dependencies were incomplete") }, "\(label)")
+            #expect(!result.candidates.contains { $0.resourceID == "uncertain-owner" }, "\(label)")
+            #expect(result.candidates.contains { $0.resourceID == "unrelated-stopped" }, "\(label)")
+            #expect(!result.candidates.contains { $0.resourceID == "used:latest" }, "\(label)")
+            #expect(!result.candidates.contains { $0.resourceID == "used-net" }, "\(label)")
+            #expect(result.candidates.contains { $0.resourceID == "unused:latest" }, "\(label)")
+            #expect(result.candidates.contains { $0.resourceID == "unused-net" }, "\(label)")
+            #expect(!result.candidates.contains { $0.category == .volumes }, "\(label)")
+        }
+    }
+
+    @Test func explicitNonVolumeMountKindsKeepVolumeEligibility() async throws {
+        let mixedMounts: [[String: Any]] = [
+            ["type": ["volume": ["name": "mounted-volume"]]],
+            ["type": ["block": ["format": "ext4"]]],
+            ["type": ["virtiofs": [:]]],
+            ["type": ["tmpfs": [:]]]
+        ]
+        let mounted = container("mounted", state: "running", image: "base:latest", volume: nil, network: "", mounts: mixedMounts)
+        let client = ScriptedCleanupClient(fixtures: .complete(
+            containers: [mounted], images: [], networks: [], volumes: [volume("mounted-volume"), volume("unused-volume")]
+        ))
+
+        let result = await ContainerCleanupService(client: client).scan()
+        #expect(result.categoryFailures.isEmpty)
+        #expect(result.candidates.contains { $0.resourceID == "unused-volume" })
+        #expect(!result.candidates.contains { $0.resourceID == "mounted-volume" })
+    }
+
+    @Test func incompleteBuilderAndMachineMountsDisableVolumeCandidates() async throws {
+        let malformedMount: [[String: Any]] = [["type": ["futurefs": [:]]]]
+        let builder = container("buildkit", state: "running", image: "builder:latest", volume: nil, network: "", mounts: malformedMount)
+        let backingContainer = container("machine-backing", state: "running", image: "machine:latest", volume: nil, network: "", mounts: malformedMount)
+        let client = ScriptedCleanupClient(fixtures: .complete(
+            containers: [container("ordinary", state: "stopped", image: "base:latest", volume: nil, network: "")],
+            images: [image("unused:latest", digest: "sha256:" + String(repeating: "b", count: 64))],
+            networks: [network("unused-net")], volumes: [volume("unused-volume")],
+            machines: [["id": "dev", "status": "stopped"]],
+            inspect: ["machine-backing": [backingContainer]],
+            machineInspections: ["dev": ["id": "dev", "image": ["reference": "machine:latest", "descriptor": ["digest": "sha256:" + String(repeating: "c", count: 64)]], "containerId": "machine-backing"]],
+            builderStatus: [builder]
+        ))
+
+        let result = await ContainerCleanupService(client: client).scan()
+        #expect(result.categoryFailures[.volumes] != nil)
+        #expect(result.categoryFailures[.containers] == nil)
+        #expect(result.categoryFailures[.images] == nil)
+        #expect(result.categoryFailures[.networks] == nil)
+        #expect(result.candidates.contains { $0.resourceID == "ordinary" })
+        #expect(result.candidates.contains { $0.resourceID == "unused:latest" })
+        #expect(result.candidates.contains { $0.resourceID == "unused-net" })
+        #expect(!result.candidates.contains { $0.category == .volumes })
+    }
+
+    @Test func revalidationRejectsVolumeWhenMountDependenciesBecomeIncomplete() async throws {
+        let reviewed = FixtureSet.complete(containers: [], images: [], networks: [], volumes: [volume("unused-volume")])
+        let malformedOwner = container("new-owner", state: "running", image: "base:latest", volume: nil, network: "", mounts: [["type": ["futurefs": [:]]]])
+        let changed = FixtureSet.complete(containers: [malformedOwner], images: [], networks: [], volumes: [volume("unused-volume")])
+        let service = ContainerCleanupService(client: ScriptedCleanupClient(sequence: [reviewed, changed]))
+
+        let firstScan = await service.scan()
+        let candidate = try #require(firstScan.candidates.first { $0.resourceID == "unused-volume" })
+        let eligibility = await service.revalidate(candidate)
+        #expect(!eligibility.eligible)
+        #expect(eligibility.reason.contains("volume dependencies"))
+    }
+
     @Test func excludesPluginOwnedStoppedContainersButKeepsTheirResourcesReferenced() async throws {
         let client = ScriptedCleanupClient(fixtures: .complete(
             containers: [container("k8s-cluster", state: "stopped", image: "cluster-node:latest", volume: "cluster-data", network: "cluster-network", pluginOwner: "k8s"),
@@ -255,9 +355,10 @@ struct CleanupServiceTests {
         #expect(truncated == .unverified("Could not verify whether the reviewed resource was removed."))
     }
 
-    private func container(_ id: String, state: String, image: String, volume: String?, network: String, creationDate: String? = "2026-01-01T00:00:00Z", pluginOwner: String? = nil) -> [String: Any] {
+    private func container(_ id: String, state: String, image: String, volume: String?, network: String, creationDate: String? = "2026-01-01T00:00:00Z", pluginOwner: String? = nil, mounts suppliedMounts: [[String: Any]]? = nil) -> [String: Any] {
         var mounts: [[String: Any]] = []
         if let volume { mounts = [["type": ["volume": ["name": volume]], "source": volume, "destination": "/data", "options": []]] }
+        if let suppliedMounts { mounts = suppliedMounts }
         let networks: [[String: Any]] = network.isEmpty ? [] : [["network": network, "options": ["hostname": id]]]
         var configuration: [String: Any] = ["id": id, "image": ["reference": image, "descriptor": ["digest": "sha256:" + String(repeating: "a", count: 64), "mediaType": "application/vnd.oci.image.index.v1+json"]], "mounts": mounts, "networks": networks]
         if let creationDate { configuration["creationDate"] = creationDate }
