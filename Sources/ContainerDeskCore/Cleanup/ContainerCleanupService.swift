@@ -1,4 +1,5 @@
 import Foundation
+import ContainerResource
 
 /// Builds a fresh dependency-aware cleanup review from structured CLI output.
 /// Every read is bounded and parsed through an allowlist; raw command output is never
@@ -153,9 +154,13 @@ public struct ContainerCleanupService: Sendable {
         }
 
         let allContainers = containerRecords + machineContainers + builderContainers
+        if allContainers.contains(where: { !$0.volumeDependenciesComplete }) {
+            failures[.volumes] = failures[.volumes] ?? "Container volume dependencies could not be verified."
+            warnings.append("Container volume dependencies were incomplete; volume cleanup is disabled.")
+        }
         var candidates: [CleanupCandidate] = []
         if failures[.containers] == nil {
-            for record in containerRecords where record.state == "stopped" && !record.pluginManaged && !builderIDs.contains(record.id) && !machineContainers.contains(where: { $0.id == record.id }) {
+            for record in containerRecords where record.state == "stopped" && record.volumeDependenciesComplete && !record.pluginManaged && !builderIDs.contains(record.id) && !machineContainers.contains(where: { $0.id == record.id }) {
                 candidates.append(.init(category: .containers, resourceID: record.id, title: record.id, reason: "Stopped container", identity: .container(id: record.id, creationDate: record.creationDate, state: record.state, image: record.image, imageDigest: record.imageDigest, volumes: record.volumes.sorted(), networks: record.networks.sorted())))
             }
         }
@@ -333,6 +338,7 @@ public struct ContainerCleanupService: Sendable {
         let imageDigest: String
         let volumes: Set<String>
         let networks: Set<String>
+        let volumeDependenciesComplete: Bool
         let pluginManaged: Bool
     }
     private struct ImageRecord {
@@ -364,11 +370,24 @@ public struct ContainerCleanupService: Sendable {
               let imageDescriptor = imageObject["descriptor"] as? [String: Any], let imageDigest = string(imageDescriptor["digest"]), normalizeDigest(imageDigest) != nil,
               let mountValues = configuration["mounts"] as? [Any], let networkValues = configuration["networks"] as? [Any] else { throw DecodeFailure.malformed }
         var volumes = Set<String>()
+        var volumeDependenciesComplete = true
         for mountValue in mountValues {
-            guard let mount = mountValue as? [String: Any], let type = mount["type"] as? [String: Any] else { throw DecodeFailure.malformed }
-            if let volume = type["volume"] as? [String: Any] {
-                guard let name = string(volume["name"]), !name.isEmpty else { throw DecodeFailure.malformed }
+            guard let mount = mountValue as? [String: Any], let type = mount["type"] as? [String: Any],
+                  type.count == 1, let (kind, payload) = type.first, let details = payload as? [String: Any] else {
+                volumeDependenciesComplete = false
+                continue
+            }
+            switch kind {
+            case "volume":
+                guard let name = string(details["name"]), VolumeStorage.isValidVolumeName(name) else {
+                    volumeDependenciesComplete = false
+                    continue
+                }
                 volumes.insert(name)
+            case "block", "virtiofs", "tmpfs":
+                break
+            default:
+                volumeDependenciesComplete = false
             }
         }
         var networks = Set<String>()
@@ -376,7 +395,7 @@ public struct ContainerCleanupService: Sendable {
             guard let network = networkValue as? [String: Any], let name = string(network["network"]) else { throw DecodeFailure.malformed }
             networks.insert(name)
         }
-        return ContainerRecord(id: id, creationDate: creationDate, state: state.lowercased(), image: image, imageDigest: imageDigest, volumes: volumes, networks: networks, pluginManaged: isPluginManagedOrUnknown(configuration["labels"]))
+        return ContainerRecord(id: id, creationDate: creationDate, state: state.lowercased(), image: image, imageDigest: imageDigest, volumes: volumes, networks: networks, volumeDependenciesComplete: volumeDependenciesComplete, pluginManaged: isPluginManagedOrUnknown(configuration["labels"]))
     }
 
     /// Plugin-owned containers require their plugin's teardown workflow. Treat
