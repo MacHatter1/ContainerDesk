@@ -50,6 +50,9 @@ struct MLXFeatureView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Every other destination opens with a page header; this one had none once the
+            // window toolbar stopped repeating the page title.
+            WorkspaceHeader(title: ContainerSection.mlxModels.title, subtitle: "Run and chat with local models · loopback only", symbol: ContainerSection.mlxModels.symbol, tint: ContainerSection.mlxModels.tint)
             toolbar
             if let notice { InlineNotice(message: notice, kind: .success).padding(.horizontal, 16).padding(.vertical, 8).transition(.opacity.combined(with: .move(edge: .top))) }
             if page == .models {
@@ -124,7 +127,6 @@ struct MLXFeatureView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .background(.bar)
     }
 
     private var pagePicker: some View {
@@ -198,28 +200,30 @@ struct MLXFeatureView: View {
         Table(filteredModels, selection: $selectedID, sortOrder: $sortOrder) {
             TableColumn("Model", value: \.displayName) { model in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(model.displayName).font(.system(.body, weight: .medium)).lineLimit(1)
-                    Text(model.repositoryID ?? model.path.lastPathComponent)
-                        .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                    Text(model.displayName).font(.system(.body, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    let secondary = model.repositoryID ?? model.path.lastPathComponent
+                    if secondary != model.displayName {
+                        Text(secondary).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
                 }
                 .help(model.path.path)
             }
-            .width(min: 220, ideal: 340)
+            .width(min: 200, ideal: 300)
             TableColumn("Source") { model in Label(sourceLabel(model.source), systemImage: sourceIcon(model.source)).foregroundStyle(.secondary) }
-                .width(min: 130, ideal: 170)
-            TableColumn("Type") { model in Text(model.modelType ?? "—").foregroundStyle(.secondary).lineLimit(1) }
                 .width(min: 110, ideal: 150)
+            TableColumn("Type") { model in Text(model.modelType ?? "—").foregroundStyle(.secondary).lineLimit(1) }
+                .width(min: 70, ideal: 100)
             TableColumn("Quantization") { model in Text(model.quantizationBits.map { "\($0)-bit" } ?? "—").foregroundStyle(.secondary) }
-                .width(min: 105, ideal: 125)
+                .width(min: 85, ideal: 100)
             TableColumn("Size") { model in Text(byteCount(model.diskBytes)).monospacedDigit().foregroundStyle(.secondary) }
-                .width(min: 85, ideal: 105)
+                .width(min: 70, ideal: 90)
             TableColumn("Local Server") { model in
                 if let server = store.runningServers.first(where: { $0.modelID == model.id && $0.state != .stopped }) {
                     Label(server.state.rawValue.capitalized, systemImage: server.state == .running ? "circle.fill" : "circle.dashed")
                         .font(.caption).foregroundStyle(server.state == .running ? .green : .secondary)
                 } else { Text("—").foregroundStyle(.tertiary) }
             }
-            .width(min: 110, ideal: 140)
+            .width(min: 90, ideal: 110)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -241,7 +245,7 @@ struct MLXFeatureView: View {
                 .transition(.opacity)
                 .animation(ContainerDeskMotion.animation(reduceMotion: reduceMotion), value: detailTab)
             } else {
-                FeatureEmptyState(title: "Select a local model", message: emptyDescription, symbol: "cpu")
+                FeatureEmptyState(title: store.models.isEmpty ? "No Local Models" : "Select a Model", message: store.models.isEmpty ? emptyDescription : "Choose a model to see its details, start a local server, and chat with it.", symbol: ContainerSection.mlxModels.symbol)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -268,7 +272,8 @@ struct MLXFeatureView: View {
             } else {
                 Button("Start Server", systemImage: "play.fill") { Task { await startServer(model) } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!store.capability.available || !model.isReady || store.isShuttingDown)
+                    .disabled(!store.capability.available || !model.isReady || !portIsValid || store.isShuttingDown)
+                    .help(portIsValid ? "Start a local server for this model" : "Choose a port from 1024 to 65535")
             }
             if model.source == .appManagedDownload || model.source == .importedDirectory {
                 Menu {
@@ -336,25 +341,41 @@ struct MLXFeatureView: View {
 
     private func serverConfiguration(_ model: MLXModelRecord) -> some View {
         NeutralPanel(title: "Local inference server") {
-            HStack(alignment: .firstTextBaseline, spacing: 20) {
-                LabeledContent("Address", value: "127.0.0.1")
-                LabeledContent("Port", value: String(port))
-                Text("Server binds to this Mac only.").font(.caption).foregroundStyle(.secondary)
+            // One labelled row per setting; the port was shown twice and Start Server duplicated
+            // the button in the detail header.
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 10) {
+                GridRow {
+                    Text("Address").foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+                    HStack(spacing: 8) {
+                        Text("127.0.0.1").monospacedDigit()
+                        Text("This Mac only").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                GridRow {
+                    Text("Port").foregroundStyle(.secondary)
+                    TextField("Port", value: $port, format: .number.grouping(.never))
+                        .labelsHidden().frame(width: 80)
+                        .foregroundStyle(portIsValid ? Color.primary : Color.red)
+                        .help("1024–65535")
+                }
+                GridRow {
+                    Text("Max tokens").foregroundStyle(.secondary)
+                    Stepper(value: $maxTokens, in: 1...32_768, step: 128) { Text(maxTokens.formatted()).monospacedDigit() }
+                }
+                GridRow {
+                    Text("Temperature").foregroundStyle(.secondary)
+                    HStack {
+                        Slider(value: $temperature, in: 0...2, step: 0.05).frame(width: 160).labelsHidden()
+                        Text(temperature, format: .number.precision(.fractionLength(2))).monospacedDigit()
+                    }
+                }
             }
-            HStack(spacing: 14) {
-                TextField("Port", value: $port, format: .number.grouping(.never)).frame(width: 90)
-                Stepper("Max tokens · \(maxTokens)", value: $maxTokens, in: 1...32_768, step: 128)
-                    .frame(maxWidth: 240)
-                HStack { Text("Temperature"); Slider(value: $temperature, in: 0...2, step: 0.05).frame(width: 130); Text(temperature, format: .number.precision(.fractionLength(2))).monospacedDigit() }
-            }
-            HStack {
-                LabeledPrimaryButton(title: "Start Server", systemImage: "play.fill") { Task { await startServer(model) } }
-                    .disabled(!store.capability.available || !model.isReady || !((1024...65535).contains(Int(port))) || store.isShuttingDown)
-                Text("Starting a server may load model weights into unified memory.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            Text("Starting a server may load the model’s weights into unified memory.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
+
+    private var portIsValid: Bool { (1024...65535).contains(Int(port)) }
 
     @State private var port: UInt16 = 8080
     @State private var maxTokens = 512
@@ -400,7 +421,7 @@ struct MLXFeatureView: View {
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor)))
             } else {
-                ContentUnavailableView("No server for this model", systemImage: "server.rack", description: Text("Start the local server from Overview to see its live output here."))
+                ContentUnavailableView("No Server for This Model", systemImage: "server.rack", description: Text("Start the local server from Overview to see its live output here."))
             }
         }
         .padding(18)
@@ -501,7 +522,7 @@ struct MLXFeatureView: View {
         switch source { case .huggingFaceCache: "shippingbox"; case .importedDirectory: "folder"; case .appManagedDownload: "arrow.down.app" }
     }
 
-    private func byteCount(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+    private func byteCount(_ bytes: Int64) -> String { fileSizeLabel(bytes) }
     private func parameterCount(_ count: Int64) -> String { count >= 1_000_000_000 ? String(format: "%.1fB", Double(count) / 1_000_000_000) : String(format: "%.0fM", Double(count) / 1_000_000) }
 }
 

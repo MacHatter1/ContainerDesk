@@ -246,7 +246,40 @@ struct DockerContainersTests {
     }
 }
 
-private actor DockerFixture: ContainerClient {
+extension DockerContainersTests {
+    @MainActor @Test func statsPollingSamplesRunningContainersUntilTheLastWindowLeaves() async throws {
+        let client = DockerFixture()
+        await client.setRunning()
+        let store = DockerContainersStore(client: client, environment: [:])
+        await store.refresh()
+        let id = try #require(store.inventory?.containers.first?.id)
+
+        store.setStatsPolling(true, forWindow: "first")
+        store.setStatsPolling(true, forWindow: "second")
+        for _ in 0..<200 where store.stats.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.stats[id] == DockerContainerStats(id: id, cpuPercent: 50, memoryUsageBytes: 134_217_728, memoryLimitBytes: 536_870_912))
+        #expect(store.engineCPUCount == 4)
+        #expect(await client.calls.contains(["--context", "desktop-linux", "container", "stats", "--no-stream", "--no-trunc",
+                                             "--format", #"{"id":{{json .ID}},"cpu":{{json .CPUPerc}},"memory":{{json .MemUsage}}}"#, "--", id]))
+
+        // Closing one window keeps the other's gauges live; closing the last one stops polling.
+        store.setStatsPolling(false, forWindow: "first")
+        #expect(store.isPollingStats)
+        store.setStatsPolling(false, forWindow: "second")
+        #expect(!store.isPollingStats)
+
+        store.setStatsPolling(true, forWindow: "first")
+        await store.shutdownStats()
+        #expect(!store.isPollingStats)
+        let callsAfterShutdown = await client.statsCalls
+        store.setStatsPolling(true, forWindow: "first")
+        #expect(!store.isPollingStats)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await client.statsCalls == callsAfterShutdown)
+    }
+}
+
+actor DockerFixture: ContainerClient {
     enum IdentityResponse { case valid, empty, malformed, offline, truncated }
     enum ListResponse { case populated, empty, malformed, offline, truncated }
     private var identityResponse = IdentityResponse.valid
@@ -264,6 +297,8 @@ private actor DockerFixture: ContainerClient {
     private var listWaiter: CheckedContinuation<Void, Never>?
     private var infoWaiter: CheckedContinuation<Void, Never>?
     private(set) var calls: [[String]] = []
+    private(set) var statsCalls = 0
+    func setRunning() { state = "running" }
     var workloadCalls: [[String]] {
         calls.filter { $0.contains(where: { ["run", "start", "stop", "restart", "pause", "unpause", "rm", "logs"].contains($0) }) }
     }
@@ -296,6 +331,7 @@ private actor DockerFixture: ContainerClient {
             let json = #"{"Host":"\#(host)","SkipTLSVerify":\#(skipTLSVerify)}"#
             return result(json + "\n")
         }
+        if command == ["info", "--format", "{{.NCPU}}"] { return result("4\n") }
         if command.first == "info" {
             let identity = daemonID
             if infoGateRequested {
@@ -328,6 +364,9 @@ private actor DockerFixture: ContainerClient {
             case .empty: return result("")
             }
         case "start", "run": state = "running"; return result(id + "\n")
+        case "stats":
+            statsCalls += 1
+            return result(#"{"id":"\#(id)","cpu":"50.00%","memory":"128MiB / 512MiB"}"# + "\n")
         case "logs": return result("", stderr: "diagnostic from fixture")
         default: throw DockerContainerError("Unexpected container command")
         }

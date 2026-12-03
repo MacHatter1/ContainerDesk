@@ -137,7 +137,8 @@ struct StackManagementActions: View {
                     Button("Rename Stack…") { edit() }
                     Divider()
                     Button("Delete Stack…", role: .destructive) { delete(stack) }
-                } label: { Image(systemName: "ellipsis.circle") }
+                } label: { MoreActionsLabel() }
+                .moreActionsMenuStyle()
                 .help("More stack actions")
                 .accessibilityLabel("More stack actions")
             } else {
@@ -169,8 +170,9 @@ struct StackMemberMenu: View {
                     }
                 }
             }
-        } label: { Image(systemName: "ellipsis.circle") }
+        } label: { Image(systemName: "ellipsis") }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("Manage \(containerTitle)").accessibilityLabel("Manage \(containerTitle)")
         .accessibilityLabel("Manage \(containerTitle)")

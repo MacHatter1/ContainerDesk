@@ -36,13 +36,18 @@ struct BuildFeatureView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            HStack(alignment: .top, spacing: 16) {
+            HStack(alignment: .top, spacing: 0) {
                 ScrollView { buildForm.padding(16) }.frame(maxWidth: .infinity)
-                builderPanel.frame(width: 250)
+                builderPanel.frame(width: 250).padding([.vertical, .trailing], 16)
             }
             .frame(minHeight: 260, maxHeight: .infinity)
             Divider()
-            outputPanel.padding(16).frame(minHeight: 170, idealHeight: 235)
+            // Keep the idle placeholder short so the form is not squeezed before any build runs.
+            if progress.isEmpty && error == nil && !running {
+                outputPanel.padding(16).frame(height: 120)
+            } else {
+                outputPanel.padding(16).frame(minHeight: 170, idealHeight: 235, maxHeight: .infinity)
+            }
             HStack { Label(running ? "Running BuildKit operation" : "BuildKit image builder", systemImage: running ? "hammer.fill" : "shippingbox"); Spacer(); Button("Advanced Build Options…", systemImage: "slider.horizontal.3") { showAdvanced = true }.disabled(running) }
                 .font(.caption).foregroundStyle(.secondary).padding(10).background(.bar)
         }
@@ -63,7 +68,7 @@ struct BuildFeatureView: View {
     }
 
     private var header: some View {
-        WorkspaceHeader(title: "Build Images", subtitle: "BuildKit · Dockerfile or Containerfile · progress remains in this view", symbol: "hammer.fill", tint: .orange) {
+        WorkspaceHeader(title: "Build Images", subtitle: "BuildKit · Dockerfile or Containerfile · progress remains in this view", symbol: ContainerSection.builds.symbol, tint: ContainerSection.builds.tint) {
             Button {
                 if running { operation.cancel() } else { startBuild() }
             } label: {
@@ -71,23 +76,57 @@ struct BuildFeatureView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!running && (contextURL == nil || tags.lines.isEmpty))
+            .help(buildDisabledReason ?? (running ? "Cancel the running operation" : "Build the image with BuildKit"))
             Button("Refresh", systemImage: "arrow.clockwise") { Task { await refreshBuilderStatus() } }.disabled(running)
+        }
+    }
+
+    /// Says what is missing instead of leaving a silently disabled button.
+    private var buildDisabledReason: String? {
+        guard !running else { return nil }
+        switch (contextURL == nil, tags.lines.isEmpty) {
+        case (true, true): return "Choose a build folder and enter an image tag to build"
+        case (true, false): return "Choose a build folder to build"
+        case (false, true): return "Enter an image tag to build"
+        case (false, false): return nil
         }
     }
 
     private var buildForm: some View {
         VStack(alignment: .leading, spacing: 14) {
             GroupBox("Build context") {
-                VStack(alignment: .leading, spacing: 9) {
-                    LabeledContent("Context") {
-                        HStack { Text(contextURL?.path ?? "No folder selected").lineLimit(1).truncationMode(.middle).font(.system(.caption, design: .monospaced)); Spacer(); Button("Choose…") { contextImporter = true } }
+                // One label column so every value and field starts at the same edge.
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 9) {
+                    GridRow {
+                        formLabel("Context")
+                        HStack {
+                            if let contextURL {
+                                Text(contextURL.path).lineLimit(1).truncationMode(.middle).font(.system(.callout, design: .monospaced)).help(contextURL.path)
+                            } else {
+                                Text("No folder selected").font(.callout).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Choose…") { contextImporter = true }
+                        }
                     }
-                    LabeledContent("Dockerfile") {
-                        HStack { Text(dockerfileURL?.lastPathComponent ?? "Dockerfile or Containerfile").font(.caption).foregroundStyle(.secondary); Spacer(); Button("Choose…") { dockerfileImporter = true } }
+                    GridRow {
+                        formLabel("Dockerfile")
+                        HStack {
+                            Text(dockerfileURL?.lastPathComponent ?? "Default: Dockerfile or Containerfile").font(.callout).foregroundStyle(.secondary)
+                                .help(dockerfileURL?.path ?? "The CLI uses Dockerfile, then Containerfile, from the build folder.")
+                            Spacer()
+                            Button("Choose…") { dockerfileImporter = true }
+                        }
                     }
-                    TextField("Image tag", text: $tags, prompt: Text("app:latest, one tag per line"), axis: .vertical).lineLimit(2...4)
-                        .font(.system(.body, design: .monospaced))
+                    GridRow(alignment: .firstTextBaseline) {
+                        formLabel("Tags")
+                        TextField("Image tags", text: $tags, prompt: Text("app:latest, one tag per line"), axis: .vertical).lineLimit(2...4)
+                            .textFieldStyle(.roundedBorder)
+                            .labelsHidden()
+                            .font(.system(.body, design: .monospaced))
+                    }
                 }
+                .padding(.top, 5)
             }
             GroupBox("Build settings") {
                 VStack(alignment: .leading, spacing: 9) {
@@ -99,15 +138,26 @@ struct BuildFeatureView: View {
                         TextField("id=...,src=... or env=..., one per line", text: $secrets, axis: .vertical).lineLimit(2...4).font(.system(.body, design: .monospaced))
                     }
                     .animation(ContainerDeskMotion.animation(reduceMotion: reduceMotion), value: showSecrets)
-                    HStack {
-                        LabeledContent("Platform") { TextField("linux/arm64", text: $platform).textFieldStyle(.roundedBorder) }
-                        LabeledContent("Target") { TextField("production", text: $target).textFieldStyle(.roundedBorder) }
+                    Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 9) {
+                        GridRow {
+                            formLabel("Platform")
+                            TextField("Platform", text: $platform, prompt: Text("linux/arm64")).labelsHidden()
+                            formLabel("Target")
+                            TextField("Target", text: $target, prompt: Text("production")).labelsHidden()
+                        }
+                        GridRow {
+                            formLabel("CPU limit")
+                            TextField("CPU limit", text: $cpus, prompt: Text("2")).labelsHidden()
+                            formLabel("Memory")
+                            TextField("Memory", text: $memory, prompt: Text("2048MB")).labelsHidden()
+                        }
+                        GridRow {
+                            formLabel("Output")
+                            TextField("Output", text: $outputType, prompt: Text("type=oci or type=tar,dest=...")).labelsHidden()
+                                .gridCellColumns(3)
+                        }
                     }
-                    HStack {
-                        LabeledContent("CPU limit") { TextField("2", text: $cpus).textFieldStyle(.roundedBorder) }
-                        LabeledContent("Memory") { TextField("2048MB", text: $memory).textFieldStyle(.roundedBorder) }
-                    }
-                    TextField("Output", text: $outputType, prompt: Text("type=oci or type=tar,dest=..."))
+                    .textFieldStyle(.roundedBorder)
                     HStack {
                         Toggle("Pull base images", isOn: $pull)
                         Toggle("Disable cache", isOn: $noCache)
@@ -121,23 +171,39 @@ struct BuildFeatureView: View {
         }
     }
 
+    private func formLabel(_ title: String) -> some View {
+        Text(title).gridColumnAlignment(.trailing)
+    }
+
     private var builderPanel: some View {
         AccentPanel(title: "BuildKit Builder", symbol: "shippingbox.fill", tint: .blue) {
             VStack(alignment: .leading, spacing: 10) {
             Text("Runs as a separate container with configurable CPU and memory limits.").font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
                 GridRow { Text("State").foregroundStyle(.secondary); StateBadge(state: builderStateLabel) }
                 GridRow { Text("CPU limit").foregroundStyle(.secondary); Text(builderStatus?.cpus.map { String($0) } ?? "—").monospacedDigit() }
-                GridRow { Text("Memory limit").foregroundStyle(.secondary); Text(builderStatus?.memoryBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .memory) } ?? "—").monospacedDigit() }
+                GridRow { Text("Memory limit").foregroundStyle(.secondary); Text(builderStatus?.memoryBytes.map { memorySizeLabel($0) } ?? "—").monospacedDigit() }
             }
             if let builderStatusError { Text(builderStatusError).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
             Divider()
-            Button("Start Builder", systemImage: "play.fill") { Task { await builderAction(["builder", "start"], title: "Start Builder") } }.disabled(running || !builderStatusLoaded || builderStatusError != nil || builderIsRunning)
-            Button("Stop Builder", systemImage: "stop.fill") { Task { await builderAction(["builder", "stop"], title: "Stop Builder") } }.disabled(running || !builderIsRunning)
-            Button("Delete Builder…", systemImage: "trash", role: .destructive) { builderDeleteRuntime = store.captureReviewedRuntime() }.disabled(running)
+            // Equal-width buttons, like System's Administration panel.
+            Button { Task { await builderAction(["builder", "start"], title: "Start Builder") } } label: {
+                Label("Start Builder", systemImage: "play.fill").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(running || !builderStatusLoaded || builderStatusError != nil || builderIsRunning)
+            Button { Task { await builderAction(["builder", "stop"], title: "Stop Builder") } } label: {
+                Label("Stop Builder", systemImage: "stop.fill").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(running || !builderIsRunning)
+            Button(role: .destructive) { builderDeleteRuntime = store.captureReviewedRuntime() } label: {
+                Label("Delete Builder…", systemImage: "trash").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(running)
             Spacer()
             Text("Builds use the selected folder as their working directory. The CLI finds Dockerfile first, then Containerfile.")
                 .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxHeight: .infinity, alignment: .topLeading)

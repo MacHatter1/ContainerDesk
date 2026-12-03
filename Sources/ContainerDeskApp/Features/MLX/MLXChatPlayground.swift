@@ -47,14 +47,14 @@ struct MLXChatPlayground: View {
                 }
             } else if let server, server.state == .failed {
                 ContentUnavailableView(
-                    "Local server failed",
+                    "Local Server Failed",
                     systemImage: "exclamationmark.triangle",
                     description: Text(server.detail ?? "See Server Logs for details, then retry from Overview.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView(
-                    "Start this model’s server first",
+                    "Start This Model’s Server First",
                     systemImage: "play.circle",
                     description: Text("Chat Playground sends requests only to a running ContainerDesk-owned server on 127.0.0.1.")
                 )

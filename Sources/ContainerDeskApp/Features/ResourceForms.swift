@@ -45,8 +45,9 @@ struct ResourceFormSheet: View {
                     }
                     if section == .registries {
                         TextField("Registry host", text: $name, prompt: Text("registry.example:5000"))
-                        TextField("Username", text: $username)
-                        SecureField("Password or token", text: $password)
+                        // Empty fields in a grouped form draw nothing, so a prompt shows where to type.
+                        TextField("Username", text: $username, prompt: Text("Required"))
+                        SecureField("Password or token", text: $password, prompt: Text("Required"))
                         Picker("Registry scheme", selection: $registryScheme) {
                             Text("HTTPS").tag("https")
                             Text("HTTP").tag("http")

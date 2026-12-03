@@ -42,22 +42,18 @@ struct KubernetesFeatureView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            WorkspaceHeader(title: "Local Kubernetes", subtitle: "Experimental Kubernetes plugin · single-node clusters", symbol: "shippingbox.and.arrow.backward.fill", tint: .cyan) {
+            WorkspaceHeader(title: "Local Kubernetes", subtitle: "Experimental Kubernetes plugin · single-node clusters", symbol: ContainerSection.kubernetes.symbol, tint: ContainerSection.kubernetes.tint) {
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await refreshList() } }.disabled(busy)
             }
             PluginLibraryRecoveryNotice(library: store.pluginLibrary, kind: .kubernetes)
-            HStack {
-                TextField("Cluster name for actions", text: $clusterName, prompt: Text("k8s-dev"))
-                    .frame(maxWidth: 300)
-                Text("Choose a remembered name or enter a cluster listed above.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
-            AccentPanel(title: "Installed plugin output", symbol: "terminal", tint: .cyan) {
+            AccentPanel(title: "Clusters", symbol: "terminal", tint: .cyan) {
               VStack(alignment: .leading, spacing: 10) {
-                HStack {
+                HStack(spacing: 8) {
+                    Text("Target cluster").foregroundStyle(.secondary)
+                    TextField("Target cluster", text: $clusterName, prompt: Text("k8s-dev"))
+                        .labelsHidden()
+                        .frame(maxWidth: 220)
+                        .help("Cluster actions apply to this name. Select a remembered name below, or type one from the plugin output.")
                     Spacer()
                     Button("Create Cluster…", systemImage: "plus") { showCreate = true }
                         .buttonStyle(.borderedProminent).disabled(busy)
@@ -68,24 +64,36 @@ struct KubernetesFeatureView: View {
                         Button("Delete Cluster…", systemImage: "trash", role: .destructive) { reviewDelete() }
                     }
                 }.disabled(busy)
-                Text(output.isEmpty ? "Refresh to list clusters. The 1.5.0 list command returns human-readable text and has no JSON formatter." : output)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(output.isEmpty ? .secondary : .primary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, minHeight: 100, alignment: .topLeading)
-                    .padding(12)
-                    .background(.quaternary.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+                Group {
+                    // The plugin prints only its column header when no cluster exists; show
+                    // that as a plain message instead of a header over an empty box.
+                    if listShowsNoClusters {
+                        Text("No clusters are running. Create one to get started.")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 100)
+                    } else {
+                        Text(output.isEmpty ? "Refresh to list clusters. The 1.5.0 list command returns human-readable text and has no JSON formatter." : output)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(output.isEmpty ? .secondary : .primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, minHeight: 100, alignment: .topLeading)
+                    }
+                }
+                .padding(12)
+                .background(.quaternary.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
                 if let error { Text(error).foregroundStyle(.red).font(.caption).textSelection(.enabled) }
               }
             }
             .padding(.horizontal, 16)
+            .padding(.top, 12)
             ScrollView {
                 AccentPanel(title: "Remembered cluster names", symbol: "list.bullet.rectangle", tint: .purple) {
                   VStack(alignment: .leading, spacing: 10) {
                     Text("Names are remembered when created in this app. They are references, not proof that a cluster is still live.")
                         .font(.caption).foregroundStyle(.secondary)
                     if rememberedNames.isEmpty {
-                        FeatureEmptyState(title: "No remembered names", message: "Create a cluster in this app or enter a name for an action.", symbol: "list.bullet.rectangle")
+                        FeatureEmptyState(title: "No Remembered Names", message: "Create a cluster in this app or enter a name for an action.", symbol: "list.bullet.rectangle")
+                            .frame(maxWidth: .infinity)
                             .frame(height: 130)
                     } else {
                         Table(rememberedNames.map(RememberedCluster.init), selection: $selectedName) {
@@ -104,7 +112,7 @@ struct KubernetesFeatureView: View {
                 }
                 .padding(.horizontal, 16)
             }
-            HStack { Label(busy ? "Working…" : "App quit leaves clusters running", systemImage: busy ? "hourglass" : "power") ; Spacer(); if busy { Button("Cancel", role: .destructive) { cancelOperation() } }; if !output.isEmpty { Button("Clear Output") { operation.clearOutput(); inputError = nil }.disabled(busy) } }
+            HStack { Label(busy ? "Working…" : "App quit leaves clusters running", systemImage: busy ? "hourglass" : "power") ; Spacer(); if busy { Button("Cancel", role: .destructive) { cancelOperation() } }; if !output.isEmpty && !listShowsNoClusters { Button("Clear Output") { operation.clearOutput(); inputError = nil }.disabled(busy) } }
                 .font(.caption).foregroundStyle(.secondary).padding(10).background(.bar)
                 .animation(ContainerDeskMotion.animation(reduceMotion: reduceMotion), value: busy)
         }
@@ -134,6 +142,12 @@ struct KubernetesFeatureView: View {
     }
 
     @State private var showCreateConfirmation = false
+
+    /// The plugin prints only its column header when no cluster exists.
+    private var listShowsNoClusters: Bool {
+        let lines = output.split(whereSeparator: \.isNewline).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return lines.count == 1 && lines[0].trimmingCharacters(in: .whitespaces).hasPrefix("CLUSTER")
+    }
 
     private var createSheet: some View {
         NavigationStack {

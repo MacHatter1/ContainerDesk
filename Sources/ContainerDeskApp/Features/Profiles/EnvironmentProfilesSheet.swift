@@ -53,8 +53,11 @@ struct EnvironmentProfilesSheet: View {
                     Divider()
                 }
                 profileList
-                Divider()
-                libraryFooter
+                // An empty library has nothing to act on; its empty state carries the guidance.
+                if !library.profiles.isEmpty || notice != nil {
+                    Divider()
+                    libraryFooter
+                }
             }
             .navigationTitle("Environment Profiles")
             .toolbar {
@@ -116,7 +119,7 @@ struct EnvironmentProfilesSheet: View {
             if matchingProfiles.isEmpty {
                 ContentUnavailableView(
                     library.loadError != nil ? "Profiles Unavailable" : (searchText.isEmpty ? "No Environment Profiles" : "No Matching Profiles"),
-                    systemImage: "square.stack.3d.up",
+                    systemImage: "rectangle.stack",
                     description: Text(library.loadError != nil ? "Reload the library to retry reading your saved profiles." : (searchText.isEmpty ? "Save reusable launch settings, then review them whenever you run a container." : "Try another profile name or image."))
                 )
                 .allowsHitTesting(false)
@@ -139,7 +142,7 @@ struct EnvironmentProfilesSheet: View {
                         .buttonStyle(.borderedProminent)
                 }
                 .disabled(library.loadError != nil)
-            } else {
+            } else if !library.profiles.isEmpty {
                 Text("Select a profile to edit, duplicate, export, delete, or review before running.")
                     .font(.callout).foregroundStyle(.secondary)
             }

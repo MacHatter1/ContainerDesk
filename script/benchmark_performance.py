@@ -11,6 +11,8 @@ import tempfile
 def compile_benchmark(project, source_root, baseline, binary, cache):
     models = source_root.resolve() / "Sources/ContainerDeskCore/Models"
     sources = [models / f"{name}.swift" for name in ("ResourceSummary", "ManagedStack", "StackWorkspace", "ContainerLogBuffer")]
+    if (models / "SensitiveMetadataKey.swift").exists():
+        sources.append(models / "SensitiveMetadataKey.swift")
     flags = []
     if not baseline:
         sources += [models / "StackWorkspaceCache.swift", models / "ContainerLogProjection.swift"]

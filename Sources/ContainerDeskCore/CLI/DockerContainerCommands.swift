@@ -34,6 +34,79 @@ public enum DockerEndpoint: Hashable, Sendable {
     }
 }
 
+extension DockerEndpoint {
+    /// One sample of CPU and memory for the given running containers. `--no-stream` makes Docker
+    /// measure for about a second and exit, so callers poll this rather than holding a stream open.
+    public func statsRequest(ids: [String]) -> CommandRequest {
+        let format = #"{"id":{{json .ID}},"cpu":{{json .CPUPerc}},"memory":{{json .MemUsage}}}"#
+        return containerRequest(["stats", "--no-stream", "--no-trunc", "--format", format, "--"] + ids,
+                                captureLimit: 512_000, timeout: .seconds(20))
+    }
+
+    /// The CPU count Docker's engine can schedule on, used as the gauge's 100% for containers
+    /// without their own CPU limit.
+    public var engineCPUCountRequest: CommandRequest {
+        CommandRequest(arguments: routingPrefix + ["info", "--format", "{{.NCPU}}"],
+                       captureLimit: 1_024, suppressOutputEvents: true, timeout: .seconds(10))
+    }
+}
+
+/// CPU and memory for one Docker container, as reported by `docker stats`.
+public struct DockerContainerStats: Equatable, Sendable {
+    public let id: String
+    /// Percent of one CPU core, like the Apple runtime's raw figure; 200% means two cores busy.
+    public let cpuPercent: Double?
+    public let memoryUsageBytes: Int64?
+    /// The container's memory limit, or the engine's total memory when no limit is set.
+    public let memoryLimitBytes: Int64?
+
+    public init(id: String, cpuPercent: Double?, memoryUsageBytes: Int64?, memoryLimitBytes: Int64?) {
+        self.id = id
+        self.cpuPercent = cpuPercent
+        self.memoryUsageBytes = memoryUsageBytes
+        self.memoryLimitBytes = memoryLimitBytes
+    }
+
+    private struct Line: Decodable { let id: String; let cpu: String; let memory: String }
+
+    /// Lines that fail to parse are skipped so one odd container cannot blank every gauge.
+    public static func decodeList(_ output: String) -> [String: Self] {
+        let decoder = JSONDecoder()
+        var result: [String: Self] = [:]
+        for line in output.split(whereSeparator: \.isNewline) {
+            guard let item = try? decoder.decode(Line.self, from: Data(line.utf8)),
+                  item.id.utf8.count == 64, item.id.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { continue }
+            let memory = item.memory.split(separator: "/", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            result[item.id] = Self(id: item.id, cpuPercent: percent(item.cpu),
+                                   memoryUsageBytes: memory.first.flatMap(bytes),
+                                   memoryLimitBytes: memory.count == 2 ? bytes(memory[1]) : nil)
+        }
+        return result
+    }
+
+    /// "12.34%" → 12.34. Docker prints "--" for containers it cannot sample.
+    static func percent(_ text: String) -> Double? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasSuffix("%"), let value = Double(trimmed.dropLast()), value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    /// Docker's human sizes: "94.8MiB", "7.654GiB", "512kB", "0B".
+    static func bytes(_ text: String) -> Int64? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard let unitStart = trimmed.firstIndex(where: { $0.isLetter }),
+              let number = Double(trimmed[..<unitStart]), number.isFinite, number >= 0 else { return nil }
+        let multipliers: [String: Double] = [
+            "B": 1,
+            "kB": 1e3, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12,
+            "KiB": 1_024, "MiB": 1_048_576, "GiB": 1_073_741_824, "TiB": 1_099_511_627_776,
+        ]
+        guard let multiplier = multipliers[String(trimmed[unitStart...])] else { return nil }
+        let value = number * multiplier
+        return value < Double(Int64.max) ? Int64(value.rounded()) : nil
+    }
+}
+
 public struct DockerContainer: Decodable, Equatable, Identifiable, Sendable {
     public let id: String
     public let name: String

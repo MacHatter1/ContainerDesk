@@ -105,15 +105,37 @@ struct ResourceDetailPane: View {
         HStack(spacing: 12) {
             Image(systemName: section.symbol).font(.title2).foregroundStyle(.tint).frame(width: 36, height: 36).background(.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
             VStack(alignment: .leading, spacing: 3) {
+                // The badge follows the title rather than sitting at the far edge beside the buttons.
                 HStack(spacing: 8) {
-                    Text(resource.title).font(.headline).lineLimit(1).truncationMode(.middle).frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    Text(resource.title).font(.headline).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                     if let state = resource.state { StateBadge(state: operationState ?? state).fixedSize(horizontal: true, vertical: false) }
+                    Spacer(minLength: 0)
                 }
-                Text(resource.subtitle ?? resource.id).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                if let identitySubtitle {
+                    Text(identitySubtitle).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .layoutPriority(-1)
         }
+    }
+
+    /// Image lists report their creation time as an ISO 8601 subtitle.
+    private var imageCreatedDate: Date? {
+        guard let subtitle = resource.subtitle else { return nil }
+        let formatter = ISO8601DateFormatter()
+        if let date = formatter.date(from: subtitle) { return date }
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: subtitle)
+    }
+
+    /// Avoids repeating the name when a resource's ID is the same string.
+    private var identitySubtitle: String? {
+        if section == .images { return resource.details.imageReference ?? resource.id }
+        if let subtitle = resource.subtitle, subtitle != resource.title { return subtitle }
+        if resource.id != resource.title { return resource.id }
+        return resource.details.imageReference
     }
 
     @ViewBuilder private var detailActions: some View {
@@ -131,12 +153,23 @@ struct ResourceDetailPane: View {
                 Menu {
                 Button("Save Archive…", systemImage: "square.and.arrow.down") { action(.save) }.disabled(actionsUnavailable)
                     Button("Add Tag…", systemImage: "tag") { action(.tag) }.disabled(actionsUnavailable)
-                } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).accessibilityLabel("More image actions")
+                } label: { MoreActionsLabel() }.moreActionsMenuStyle().help("More image actions").accessibilityLabel("More image actions")
             } else if section == .machines {
                 Button("Stop", systemImage: "stop.fill", role: .destructive) { action(.stop) }.disabled(actionsUnavailable)
             }
-            if tab != .files {
-                Button { refreshTask?.cancel(); refreshTask = Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.help("Refresh details").accessibilityLabel("Refresh details").disabled(detailState.isLoading || tab == .terminal)
+            let refresh = Button {
+                refreshTask?.cancel()
+                let selectedTab = tab
+                refreshTask = Task {
+                    if selectedTab == .overview { await store.refresh(section, force: true) }
+                    else { await load() }
+                }
+            } label: { Image(systemName: "arrow.clockwise") }
+                .help("Refresh details").accessibilityLabel("Refresh details")
+            if tab == .overview || tab == .inspect || tab == .logs {
+                refresh.disabled(detailState.isLoading)
+            } else {
+                refresh.hidden()
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -164,22 +197,22 @@ struct ResourceDetailPane: View {
 
     private var resourceOverview: some View {
         Form {
-            Section("Resource") {
-                LabeledContent("Name", value: resource.title)
-                LabeledContent("Identifier", value: resource.id)
-                if let subtitle = resource.subtitle { LabeledContent("Details", value: subtitle) }
-                LabeledContent("State", value: resource.state ?? "Unknown")
-                LabeledContent("Type", value: section.title)
+            // The header already shows the name and state, so only identity it lacks is listed here.
+            if resource.id != resource.title || resource.subtitle.map({ $0 != resource.title }) == true {
+                Section("Resource") {
+                    if resource.id != resource.title { LabeledContent("Identifier", value: resource.id).textSelection(.enabled) }
+                    if let subtitle = resource.subtitle, subtitle != resource.title { LabeledContent("Details", value: subtitle) }
+                }
             }
             Section {
                 if let details = resource.details.imageReference { LabeledContent("Image", value: details) }
                 if let platform = resource.details.platform { LabeledContent("Platform", value: platform) }
-                if let size = resource.details.sizeBytes { LabeledContent("Size", value: ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
+                if let size = resource.details.sizeBytes { LabeledContent("Size", value: fileSizeLabel(size)) }
                 if let digest = resource.details.digest { LabeledContent("Digest", value: digest).textSelection(.enabled) }
                 if let driver = resource.details.driver { LabeledContent("Driver", value: driver) }
                 if let subnet = resource.details.ipv4Subnet { LabeledContent("IPv4 Subnet", value: subnet) }
                 if let count = resource.details.cpuCount { LabeledContent("CPUs", value: "\(count)") }
-                if let memory = resource.details.memoryBytes ?? resource.details.memoryLimitBytes { LabeledContent("Memory", value: ByteCountFormatter.string(fromByteCount: memory, countStyle: .memory)) }
+                if let memory = resource.details.memoryBytes ?? resource.details.memoryLimitBytes { LabeledContent("Memory", value: memorySizeLabel(memory)) }
                 if let username = resource.details.registryUsername { LabeledContent("Username", value: username) }
                 if section == .containers {
                     ForEach(resource.details.publishedPorts) { port in LabeledContent("Port", value: port.hostPort.map { "\($0) → \(port.containerPort)/\(port.proto ?? "tcp")" } ?? "\(port.containerPort)/\(port.proto ?? "tcp")") }
@@ -190,45 +223,37 @@ struct ResourceDetailPane: View {
             }
         }
         .formStyle(.grouped)
+        .textSelection(.enabled)
     }
 
+    /// Same grouped label/value form as the other resource overviews, instead of a card grid
+    /// whose tall cells spread six fields over the whole pane.
     private var imageOverview: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 12) {
-                    Image(systemName: "square.stack.3d.up.fill").font(.title2).foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(resource.title).font(.headline).textSelection(.enabled)
-                        Text(resource.details.imageReference ?? resource.id).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                    }
-                }
-                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], alignment: .leading, spacing: 12) {
-                    imageMetadata("Repository", value: resource.details.imageRepository ?? resource.title)
-                    imageMetadata("Tag", value: resource.details.imageTag ?? "—")
-                    imageMetadata("Platform", value: resource.details.platform ?? "—")
-                    imageMetadata("Size", value: resource.details.sizeBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—")
-                    imageMetadata("Digest", value: resource.details.digest ?? "—")
-                    imageMetadata("Identifier", value: resource.id)
-                }
+        Form {
+            Section("Image") {
+                LabeledContent("Repository", value: resource.details.imageRepository ?? resource.title)
                 if let imageTag = resource.details.imageTag {
-                    HStack(spacing: 7) {
-                        Text("Tags").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        tagChip(imageTag)
-                    }
-                    .padding(.top, 4)
+                    LabeledContent("Tag") { tagChip(imageTag) }
+                }
+                LabeledContent("Platform", value: resource.details.platform ?? "—")
+                LabeledContent("Size", value: resource.details.sizeBytes.map { fileSizeLabel($0) } ?? "—")
+                if let created = imageCreatedDate {
+                    LabeledContent("Created", value: created.formatted(date: .abbreviated, time: .shortened))
                 }
             }
-            .padding(18)
+            Section("Identity") {
+                LabeledContent("Digest") {
+                    Text(resource.details.digest ?? "—").font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                }
+                if resource.id != resource.details.digest {
+                    LabeledContent("Identifier") {
+                        Text(resource.id).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                    }
+                }
+            }
         }
-    }
-
-    private func imageMetadata(_ title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            Text(value).font(.callout).textSelection(.enabled).lineLimit(2)
-        }
-        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-        .padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .formStyle(.grouped)
+        .textSelection(.enabled)
     }
 
     private func tagChip(_ tag: String) -> some View {
@@ -272,13 +297,13 @@ struct ResourceDetailPane: View {
     private var terminalPanel: some View {
         Group {
             if store.limitsOperationContainerID != nil {
-                ContentUnavailableView("Limits change in progress", systemImage: "terminal", description: Text("The terminal will be available when the container limits change finishes."))
+                ContentUnavailableView("Limits Change in Progress", systemImage: "terminal", description: Text("The terminal will be available when the container limits change finishes."))
             } else if section == .containers {
                 ContainerTerminalView(arguments: ["exec", "--interactive", "--tty", resource.id, "/bin/sh"], runtimeOperations: store.runtimeOperations, executablePath: store.cliPath, session: terminalSession)
             } else if section == .machines {
                 ContainerTerminalView(arguments: ["machine", "run", "--name", resource.id], runtimeOperations: store.runtimeOperations, executablePath: store.cliPath, session: terminalSession)
             } else {
-                ContentUnavailableView("Terminal unavailable", systemImage: "terminal", description: Text("A terminal is available for running containers and Linux machines."))
+                ContentUnavailableView("Terminal Unavailable", systemImage: "terminal", description: Text("A terminal is available for running containers and Linux machines."))
             }
         }
     }
@@ -290,20 +315,35 @@ struct ResourceDetailPane: View {
                 .font(.caption).foregroundStyle(.secondary)
             Label("A mounted volume can hide files copied into its mount path. Use the volume workflow or choose an unmounted container path.", systemImage: "externaldrive.badge.exclamationmark")
                 .font(.caption).foregroundStyle(.secondary)
+            // From/To labels: the fields start filled in, so placeholders alone did not say which path was which.
             GroupBox("Mac to container") {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack { TextField("Local source path", text: $detailState.hostPath, prompt: Text("~/Desktop/config.json")); Button("Choose…") { detailState.fileImporter = true } }
-                    TextField("Container destination path", text: $detailState.containerDestinationPath, prompt: Text("/etc/app/"))
-                    Button("Copy to Container", systemImage: "arrow.right") { Task { await copyToContainer() } }
-                        .disabled(detailState.hostPath.isEmpty || detailState.containerDestinationPath.isEmpty || detailState.fileOperationRunning)
+                    transferRow("From") {
+                        TextField("Local source path", text: $detailState.hostPath, prompt: Text("~/Desktop/config.json")).labelsHidden()
+                        Button("Choose…") { detailState.fileImporter = true }
+                    }
+                    transferRow("To") {
+                        TextField("Container destination path", text: $detailState.containerDestinationPath, prompt: Text("/etc/app/")).labelsHidden()
+                    }
+                    transferRow("") {
+                        Button("Copy to Container", systemImage: "arrow.right") { Task { await copyToContainer() } }
+                            .disabled(detailState.hostPath.isEmpty || detailState.containerDestinationPath.isEmpty || detailState.fileOperationRunning)
+                    }
                 }.padding(.top, 5)
             }
             GroupBox("Container to Mac") {
                 VStack(alignment: .leading, spacing: 8) {
-                    TextField("Container source path", text: $detailState.containerSourcePath, prompt: Text("/var/log/app.log"))
-                    HStack { TextField("Mac destination path", text: $detailState.hostDestinationPath, prompt: Text("~/Downloads/")); Button("Choose…") { chooseHostDestination() } }
-                    Button("Copy to Mac", systemImage: "arrow.left") { Task { await copyFromContainer() } }
-                        .disabled(detailState.hostDestinationPath.isEmpty || detailState.containerSourcePath.isEmpty || detailState.fileOperationRunning)
+                    transferRow("From") {
+                        TextField("Container source path", text: $detailState.containerSourcePath, prompt: Text("/var/log/app.log")).labelsHidden()
+                    }
+                    transferRow("To") {
+                        TextField("Mac destination path", text: $detailState.hostDestinationPath, prompt: Text("~/Downloads/")).labelsHidden()
+                        Button("Choose…") { chooseHostDestination() }
+                    }
+                    transferRow("") {
+                        Button("Copy to Mac", systemImage: "arrow.left") { Task { await copyFromContainer() } }
+                            .disabled(detailState.hostDestinationPath.isEmpty || detailState.containerSourcePath.isEmpty || detailState.fileOperationRunning)
+                    }
                 }.padding(.top, 5)
             }
             HStack {
@@ -319,8 +359,16 @@ struct ResourceDetailPane: View {
             Spacer()
         }
         .padding(.horizontal)
+        .padding(.vertical, 14)
         .fileImporter(isPresented: $detailState.fileImporter, allowedContentTypes: [.content, .data], allowsMultipleSelection: false) { result in
             switch result { case .success(let urls): if let url = urls.first { detailState.hostPath = url.path }; case .failure(let issue): detailState.error = issue.localizedDescription }
+        }
+    }
+
+    private func transferRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Text(label).frame(width: 40, alignment: .trailing).accessibilityHidden(label.isEmpty)
+            content()
         }
     }
 
@@ -359,16 +407,18 @@ struct ResourceDetailPane: View {
 
     private var inspectPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Environment values are redacted before display.")
-                .font(.caption).foregroundStyle(.secondary)
-            if let backend = detailState.inspectBackend {
-                Label(backend == .nativeAPI ? "Native API" : (detailState.inspectFallbackReason == nil ? "Container CLI" : "CLI fallback"), systemImage: backend == .nativeAPI ? "bolt.horizontal.circle" : "terminal")
-                    .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                if let backend = detailState.inspectBackend {
+                    Label(backend == .nativeAPI ? "Native API" : (detailState.inspectFallbackReason == nil ? "Container CLI" : "CLI fallback"), systemImage: backend == .nativeAPI ? "bolt.horizontal.circle" : "terminal")
+                }
+                Label("Environment values are redacted", systemImage: "eye.slash")
             }
+            .font(.caption).foregroundStyle(.secondary)
             if let fallbackReason = detailState.inspectFallbackReason { Text(fallbackReason).font(.caption).foregroundStyle(.secondary) }
             outputText
         }
         .padding(.horizontal)
+        .padding(.top, 10)
     }
 
     private func outputPanel(title: String, command: [String], sensitive: Bool = false) -> some View {
@@ -380,10 +430,10 @@ struct ResourceDetailPane: View {
     }
 
     @ViewBuilder private var outputText: some View {
-        if let currentError = detailState.error { ContentUnavailableView("Command failed", systemImage: "exclamationmark.triangle", description: Text(currentError)) }
+        if let currentError = detailState.error { ContentUnavailableView("Command Failed", systemImage: "exclamationmark.triangle", description: Text(currentError)) }
         else if transientText.isEmpty {
             if detailState.isLoading { ProgressView("Loading…").frame(maxWidth: .infinity, maxHeight: .infinity) }
-            else { ContentUnavailableView("No output", systemImage: "text.alignleft") }
+            else { ContentUnavailableView("No Output", systemImage: "text.alignleft") }
         }
         else {
             GeometryReader { proxy in
@@ -450,14 +500,22 @@ struct ResourceDetailPane: View {
                 let ownedStream = store.streamWithID(request, title: "Follow Container Logs")
                 loadOperationID = ownedStream.operationID
                 detailState.operationID = loadOperationID
+                var buffer = ContainerLogBuffer()
+                defer {
+                    if isCurrentLoad() {
+                        buffer.finishAll()
+                        appendTransient(buffer.takeText())
+                    }
+                }
                 for try await event in ownedStream.events {
                     try Task.checkCancellation()
                     guard isCurrentLoad() else { break }
                     switch event {
-                    case .standardOutput(let chunk): appendTransient(chunk)
-                    case .standardError(let chunk): appendTransient(chunk)
+                    case .standardOutput(let chunk): buffer.append(chunk, containerID: requestedResourceID)
+                    case .standardError(let chunk): buffer.append(chunk, containerID: requestedResourceID, stderr: true)
                     case .completed(let result): if !result.succeeded { throw FeatureCommandError(result: result) }
                     }
+                    appendTransient(buffer.takeText())
                 }
             } else {
                 if requestedTab == .inspect, section == .containers {
@@ -473,7 +531,7 @@ struct ResourceDetailPane: View {
                     guard isCurrentLoad() else { return }
                     guard result.succeeded else { throw FeatureCommandError(result: result) }
                     // Raw inspect bytes are never kept in view state; persist only the sanitized rendering.
-                    transientText = requestedTab == .inspect ? InspectRedactor.redact(result.standardOutput) : result.standardOutput
+                    transientText = requestedTab == .inspect ? InspectRedactor.redact(result.standardOutput) : ContainerLogBuffer.sanitizedText(result.standardOutput)
                     if requestedTab == .inspect { detailState.inspectBackend = .cli; detailState.inspectFallbackReason = nil }
                 }
             }
@@ -483,7 +541,9 @@ struct ResourceDetailPane: View {
                 if detailState.operationID == loadOperationID { detailState.operationID = nil }
             }
         } catch let issue {
-            if isCurrentLoad() { detailState.error = issue.localizedDescription }
+            if isCurrentLoad() {
+                detailState.error = requestedTab == .logs ? ContainerLogBuffer.sanitizedText(issue.localizedDescription) : issue.localizedDescription
+            }
         }
         if detailState.operationID == loadOperationID { detailState.operationID = nil }
     }
@@ -502,7 +562,7 @@ struct ResourceDetailPane: View {
     }
 
     private func appendTransient(_ chunk: String) {
-        BoundedText.append(chunk, to: &transientText)
+        if !chunk.isEmpty { BoundedText.append(chunk, to: &transientText) }
     }
 }
 

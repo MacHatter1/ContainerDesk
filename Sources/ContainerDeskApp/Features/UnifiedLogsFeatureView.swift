@@ -46,7 +46,7 @@ struct UnifiedLogsFeatureView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceHeader(title: "Unified Logs", subtitle: "A single console for your containers", symbol: "text.alignleft", tint: .teal) {
+            WorkspaceHeader(title: "Unified Logs", subtitle: "A single console for your containers", symbol: ContainerSection.logs.symbol, tint: ContainerSection.logs.tint) {
                 Text("\(logs.streamingIDs.count) streaming").font(.callout).foregroundStyle(.secondary)
                 if projection.isFiltering { ProgressView().controlSize(.small).accessibilityLabel("Filtering logs") }
             }
@@ -62,13 +62,13 @@ struct UnifiedLogsFeatureView: View {
             }
             console
             HStack(spacing: 12) {
-                Text("\(visible.count) lines · \(selected.count) selected").monospacedDigit()
+                Text("\(countLabel(visible.count, "line")) · \(selected.count) selected").monospacedDigit()
                 if logs.isPaused { Text("Paused · \(logs.pendingCount) new lines") }
                 Spacer()
                 Text("Shift-click to select a range").foregroundStyle(.tertiary)
             }.font(.caption).foregroundStyle(.secondary).padding(10).background(.bar)
             if logs.discardedCount > 0 {
-                Text("\(logs.discardedCount) older lines removed. Session buffer keeps up to 20,000 lines / 4 MB of UTF-8 text.")
+                Text("Log lines truncated or evicted: \(logs.discardedCount). Session buffer keeps up to 20,000 lines / 4 MB of UTF-8 text.")
                     .font(.caption).foregroundStyle(.secondary).padding(.bottom, 6)
             }
         }
@@ -129,11 +129,13 @@ struct UnifiedLogsFeatureView: View {
                 Picker("Container", selection: $containerFilter) {
                     Text("All sources").tag("")
                     ForEach(sources.sorted(), id: \.self) { id in Text(name(id)).tag(id) }
-                }.frame(maxWidth: 240)
+                }.frame(maxWidth: 240).disabled(sources.isEmpty)
                 TextField("Filter log text", text: $query).textFieldStyle(.roundedBorder)
                 Button(logs.isPaused ? "Resume" : "Pause", systemImage: logs.isPaused ? "play.fill" : "pause.fill") {
                     logs.setPaused(!logs.isPaused)
                 }.keyboardShortcut("p", modifiers: [.command, .shift])
+                // Nothing streams until a source is chosen; a paused console can still resume.
+                .disabled(sources.isEmpty && !logs.isPaused)
             }
             HStack {
                 Toggle("Timestamps", isOn: $showTimestamps)
@@ -147,6 +149,7 @@ struct UnifiedLogsFeatureView: View {
                     selected.removeAll()
                     jumpToken += 1
                 }
+                .disabled(sources.isEmpty)
                 Button("Export…", systemImage: "square.and.arrow.up", action: export).disabled(exportEntries.isEmpty)
             }.font(.callout)
             Text("Timestamps show when lines arrived. Pause freezes the console while collection continues in the bounded session buffer.")
@@ -181,7 +184,7 @@ struct UnifiedLogsFeatureView: View {
             }.listStyle(.plain)
                 .overlay {
                     if visible.isEmpty {
-                        ContentUnavailableView(sources.isEmpty ? "Choose log sources" : "No matching log lines", systemImage: "text.alignleft", description: Text("Choose containers in Sources, then adjust your filters as needed."))
+                        ContentUnavailableView(sources.isEmpty ? "Choose Log Sources" : "No Matching Log Lines", systemImage: "text.alignleft", description: Text(sources.isEmpty ? "Choose containers in Sources, then adjust your filters as needed." : "Try a different filter or time range."))
                     }
                 }
                 .onChange(of: visible.last?.id) { _, id in

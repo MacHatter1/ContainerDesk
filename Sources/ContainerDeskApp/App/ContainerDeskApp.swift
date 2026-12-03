@@ -25,6 +25,8 @@ struct ContainerDeskApp: App {
                 }
         }
         .defaultSize(width: 1280, height: 820)
+        // Each page has its own header, so the toolbar title only repeated it and cost a row.
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .commands {
             ContainerDeskCommands(store: store, mlxStore: mlxStore, externalMLXStore: externalMLXStore)
         }
@@ -47,15 +49,42 @@ private final class ContainerDeskAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Darwin.signal(SIGTERM, SIG_IGN)
         let signalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        signalSource.setEventHandler { Task { @MainActor in NSApp.terminate(nil) } }
+        signalSource.setEventHandler { [weak self] in self?.terminateForSignal() }
         signalSource.resume()
         terminationSignalSource = signalSource
 
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.async {
+        // A bare executable (`swift run`) has no bundle for LaunchServices to activate, so it
+        // brings itself forward. A bundled app is activated by LaunchServices on a normal launch,
+        // and forcing it here overrode `open -g`, login items and other background launches.
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
-            NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    /// Handles SIGTERM from scripts, `kill` and logout.
+    private func terminateForSignal() {
+        guard NSApp.windows.contains(where: { $0.attachedSheet != nil }) else {
+            // Terminate from a run-loop callout, not from inside this main-queue block.
+            // `applicationShouldTerminate` replies later from a main-actor task, and a
+            // terminate call nested in a main-queue block holds that queue, so quit hung.
+            NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
+            return
+        }
+        // AppKit ignores `terminate:` while a window has a sheet attached, and SwiftUI keeps its
+        // sheets attached until their own state changes, so a signal sent with any form open
+        // was dropped. Run the same guarded shutdown directly, then exit. Open forms hold no
+        // committed work; limits recovery can still decline the quit exactly as before.
+        guard !terminationInProgress else { return }
+        terminationInProgress = true
+        terminationTask = Task { @MainActor in
+            if await shutdownForTermination(alertWindow: NSApp.windows.first(where: { $0.canBecomeMain })) {
+                exit(0)
+            }
         }
     }
 
@@ -63,34 +92,39 @@ private final class ContainerDeskAppDelegate: NSObject, NSApplicationDelegate {
         guard !terminationInProgress else { return .terminateLater }
         terminationInProgress = true
         terminationTask = Task { @MainActor in
-            // Allow a disk replacement to finish its recovery transaction before
-            // shutting down its helpers. If it stalls, decline Quit instead of
-            // interrupting recovery or holding system logout indefinitely.
-            let progress = store?.limitsOperationContainerID == nil ? nil : recoveryQuitProgress()
-            let result = await LimitsQuitWaiter.wait { store?.limitsOperationContainerID != nil }
-            progress?.close()
-            guard result == .ready else {
-                terminationInProgress = false
-                terminationTask = nil
-                sender.reply(toApplicationShouldTerminate: false)
-                if result == .timedOut {
-                    let alert = NSAlert()
-                    alert.messageText = "Container recovery is still running"
-                    alert.informativeText = "ContainerDesk stayed open after waiting 30 seconds so the container disk can finish recovering. You can keep using the app and quit again when recovery finishes."
-                    alert.addButton(withTitle: "Keep App Open")
-                    if let window = sender.windows.first(where: { $0.canBecomeMain }) { alert.beginSheetModal(for: window, completionHandler: { _ in }) }
-                    else { alert.runModal() }
-                }
-                return
-            }
-            ProcessExecutableClient.beginApplicationShutdown()
-            await store?.shutdown()
-            await ContainerTerminalSession.shutdownAll()
-            await mlxStore?.shutdown()
-            await ProcessExecutableClient.shutdownAll()
-            sender.reply(toApplicationShouldTerminate: true)
+            let ready = await shutdownForTermination(alertWindow: sender.windows.first(where: { $0.canBecomeMain }))
+            sender.reply(toApplicationShouldTerminate: ready)
         }
         return .terminateLater
+    }
+
+    /// Returns false, leaving the app running, when limits recovery must keep it open.
+    private func shutdownForTermination(alertWindow: NSWindow?) async -> Bool {
+        // Allow a disk replacement to finish its recovery transaction before
+        // shutting down its helpers. If it stalls, decline Quit instead of
+        // interrupting recovery or holding system logout indefinitely.
+        let progress = store?.limitsOperationContainerID == nil ? nil : recoveryQuitProgress()
+        let result = await LimitsQuitWaiter.wait { store?.limitsOperationContainerID != nil }
+        progress?.close()
+        guard result == .ready else {
+            terminationInProgress = false
+            terminationTask = nil
+            if result == .timedOut {
+                let alert = NSAlert()
+                alert.messageText = "Container recovery is still running"
+                alert.informativeText = "ContainerDesk stayed open after waiting 30 seconds so the container disk can finish recovering. You can keep using the app and quit again when recovery finishes."
+                alert.addButton(withTitle: "Keep App Open")
+                if let alertWindow { alert.beginSheetModal(for: alertWindow, completionHandler: { _ in }) }
+                else { alert.runModal() }
+            }
+            return false
+        }
+        ProcessExecutableClient.beginApplicationShutdown()
+        await store?.shutdown()
+        await ContainerTerminalSession.shutdownAll()
+        await mlxStore?.shutdown()
+        await ProcessExecutableClient.shutdownAll()
+        return true
     }
 
     private func recoveryQuitProgress() -> NSPanel {

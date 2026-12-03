@@ -93,6 +93,10 @@ public final class AppStore {
             client = ProcessContainerClient(resolver: ExecutableResolver(overridePath: cliPath))
             resourceReader = ContainerResourceReader(cli: client, nativeAllowed: cliPath == nil)
             clientEpoch += 1
+            retryRequests.removeAll()
+            for index in operations.indices where operations[index].canRetry {
+                operations[index].canRetry = false
+            }
             limitsRecoveryService = nil
             monitoring.reset()
             managedStacks.setRuntime(cliPath: cliPath)
@@ -267,9 +271,9 @@ public final class AppStore {
     }
 
     private static func reviewedResources(_ reviewed: [ResourceSummary], match current: [ResourceSummary]) -> Bool {
+        let byID = Dictionary(grouping: current, by: \.id)
         for target in reviewed {
-            let matches = current.filter { $0.id == target.id }
-            guard matches.count == 1,
+            guard let matches = byID[target.id], matches.count == 1,
                   let reviewedIdentity = target.instanceIdentity,
                   let currentIdentity = matches[0].instanceIdentity,
                   reviewedIdentity.matches(currentIdentity) else { return false }
@@ -593,7 +597,7 @@ public final class AppStore {
                     updateOperation(cancelled)
                 } else {
                     var failed = operations.first(where: { $0.id == record.id }) ?? record
-                    failed.finishedAt = .now; failed.state = .failed; failed.error = request.redact(error.localizedDescription)
+                    failed.finishedAt = .now; failed.state = .failed; failed.error = request.sanitizeOutput(error.localizedDescription)
                     updateOperation(failed)
                 }
                 operationCancellers[record.id] = nil
@@ -631,6 +635,7 @@ public final class AppStore {
         let commands = Array(ownedCommandTasks.values)
         for command in commands { command.cancel() }
         let task = Task {
+            await dockerContainers.shutdownStats()
             await buildOperations.shutdown()
             await kubernetesOperations.shutdown()
             await withTaskGroup(of: Void.self) { group in
@@ -648,7 +653,7 @@ public final class AppStore {
               let original = operations.first(where: { $0.id == id }), original.state == .failed else {
             throw DNSAdminError.command("This operation cannot be safely retried.")
         }
-        return try await execute(request, title: "Retry: \(original.title)")
+        return try await execute(request, title: "Retry: \(original.title)", reviewedRuntime: captureReviewedRuntime())
     }
 
     /// The Containers browser publishes each engine's inventory as soon as that read finishes.
@@ -1199,7 +1204,9 @@ public final class AppStore {
 
     private func updateOperation(_ record: OperationRecord) {
         guard let index = operations.firstIndex(where: { $0.id == record.id }) else { return }
-        operations[index] = record
+        var updated = record
+        updated.canRetry = record.canRetry && retryRequests[record.id] != nil
+        operations[index] = updated
         trimHistory()
     }
 

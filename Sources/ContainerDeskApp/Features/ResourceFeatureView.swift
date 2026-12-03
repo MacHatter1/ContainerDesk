@@ -52,6 +52,14 @@ struct ResourceFeatureView: View {
         let rows = ContainerListRow.rows(apple: snapshot.items, docker: store.dockerContainers.inventory)
         return state.query.isEmpty ? rows : rows.filter { $0.matches(state.query) }
     }
+    private var totalItemCount: Int {
+        snapshot.items.count + (section == .containers ? store.dockerContainers.inventory?.containers.count ?? 0 : 0)
+    }
+    private var footerCountText: String {
+        [state.query.isEmpty ? nil : "\(visibleItemCount.formatted()) of \(totalItemCount.formatted()) shown",
+         state.selection.isEmpty ? nil : "\(state.selection.count.formatted()) selected"]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
     private var visibleItemCount: Int {
         guard section == .containers else { return items.count }
         if state.query.isEmpty { return snapshot.items.count + (store.dockerContainers.inventory?.containers.count ?? 0) }
@@ -81,11 +89,23 @@ struct ResourceFeatureView: View {
                 .animation(ContainerDeskMotion.animation(reduceMotion: reduceMotion), value: currentNotice.id)
             }
             VSplitView {
-                resourceTable
-                    .scrollPosition(id: $state.scrolledResourceID)
-                    .frame(minHeight: 180, idealHeight: 400, maxHeight: .infinity)
-                detailPaneContainer
+                Group {
+                    if visibleItemCount == 0 {
+                        // Striped empty rows behind centred text read as clutter; show the state on its own.
+                        emptyTableOverlay
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(nsColor: .controlBackgroundColor))
+                    } else {
+                        resourceTable.scrollPosition(id: $state.scrolledResourceID)
+                    }
+                }
+                .frame(minHeight: hasDetail ? 140 : 180, idealHeight: hasDetail ? 230 : 400, maxHeight: .infinity)
+                if hasDetail || visibleItemCount > 0 { detailPaneContainer }
             }
+            // The split keeps its divider when the detail grows from a one-line placeholder, which
+            // left Logs, Stats and Files about six lines tall. Rebuilding it when a selection first
+            // appears or clears applies the ideal heights: a compact list over a usable inspector.
+            .id(hasDetail)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             footer
         }
@@ -132,8 +152,12 @@ struct ResourceFeatureView: View {
             if state.focusedID == nil { state.focusedID = new.first }
             if old.isEmpty != new.isEmpty { state.detailTab = .overview }
         }
-        .onAppear { if isActive { updateStatsTarget() } }
+        .onAppear {
+            if isActive { updateStatsTarget() }
+            if section == .containers { store.dockerContainers.setStatsPolling(isActive, forWindow: sceneID) }
+        }
         .onReceive(activation.$isActive.dropFirst().removeDuplicates()) { active in
+            if section == .containers { store.dockerContainers.setStatsPolling(active, forWindow: sceneID) }
             if active { updateStatsTarget() }
             else {
                 clearStatsTargetIfNeeded()
@@ -153,6 +177,7 @@ struct ResourceFeatureView: View {
             updateStatsTarget()
         }
         .onDisappear {
+            if section == .containers { store.dockerContainers.setStatsPolling(false, forWindow: sceneID) }
             clearStatsTargetIfNeeded()
             state.dismissPresentations()
         }
@@ -180,7 +205,7 @@ struct ResourceFeatureView: View {
                         .frame(width: 34, height: 34)
                         .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("No resource selected").font(.subheadline.weight(.semibold))
+                        Text("No Resource Selected").font(.subheadline.weight(.semibold))
                         Text("Select a row to see details and available actions.").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
@@ -191,10 +216,55 @@ struct ResourceFeatureView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(minHeight: hasDetail ? 240 : 78, idealHeight: hasDetail ? 320 : 96, maxHeight: hasDetail ? .infinity : 96, alignment: .top)
+        .frame(minHeight: hasDetail ? 400 : 78, idealHeight: hasDetail ? 520 : 96, maxHeight: hasDetail ? .infinity : 96, alignment: .top)
     }
 
     private var hasDetail: Bool { selected != nil || selectedDocker != nil }
+
+    /// Explains an empty table instead of leaving blank rows under a "select a row" prompt.
+    @ViewBuilder private var emptyTableOverlay: some View {
+        if visibleItemCount == 0 {
+            if !state.query.isEmpty {
+                ContentUnavailableView.search(text: state.query)
+            } else if case .failed(let message) = snapshot.state, section != .containers || store.dockerContainers.inventory == nil {
+                ContentUnavailableView {
+                    Label("Couldn’t Load \(section.title)", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(message).lineLimit(4)
+                } actions: {
+                    Button("Try Again") { Task { await refreshBrowser(force: true) } }
+                }
+            } else if snapshot.state == .loaded || (section == .containers && store.dockerContainers.inventory != nil && !appleContainersAvailable) {
+                ContentUnavailableView {
+                    Label("No \(section.title)", systemImage: section.symbol)
+                } description: {
+                    Text(emptyMessage)
+                } actions: {
+                    if section != .containers || appleContainersAvailable || store.dockerContainers.inventory != nil {
+                        Button(section == .containers && !appleContainersAvailable ? "Run Docker Container…" : primaryActionTitle) {
+                            if section == .containers && !appleContainersAvailable { showDockerRun() }
+                            else { state.showingCreate = true }
+                        }
+                    }
+                }
+                .symbolRenderingMode(.hierarchical)
+            } else {
+                ProgressView("Loading \(section.title)…").controlSize(.small)
+            }
+        }
+    }
+
+    private var emptyMessage: String {
+        switch section {
+        case .containers: "Run a container from an image. Containers you start with the Apple or Docker CLI also appear here."
+        case .images: "Pull an image from a registry or load an OCI archive."
+        case .volumes: "Create a volume to keep data between container runs."
+        case .networks: "Create a network to connect containers to each other."
+        case .registries: "Log in to a registry to push images and pull private ones."
+        case .machines: "Create a machine to get started."
+        default: "Nothing to show yet."
+        }
+    }
 
     private func refreshBrowser(force: Bool = false) async {
         if section == .containers { await store.refreshContainerList(force: force) }
@@ -209,7 +279,7 @@ struct ResourceFeatureView: View {
         case .networks: networksTable
         case .registries: registriesTable
         case .machines: machinesTable
-        default: ContentUnavailableView("No resource table", systemImage: section.symbol)
+        default: ContentUnavailableView("No Resource Table", systemImage: section.symbol)
         }
     }
 
@@ -221,7 +291,10 @@ struct ResourceFeatureView: View {
                                  isSelected: state.selection.contains(row.id), runtimeLabel: row.docker == nil ? nil : "Docker")
             }
             .width(min: 155, ideal: 230)
-            TableColumn("Image") { Text($0.summary.details.imageReference.map(shortImageReference) ?? "—").lineLimit(1).foregroundStyle(.secondary) }.width(min: 120, ideal: 180)
+            TableColumn("Image") { row in
+                Text(row.summary.details.imageReference.map(ContainerListFormat.image) ?? "—").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    .help(row.summary.details.imageReference ?? "")
+            }.width(min: 110, ideal: 170)
             TableColumn("State", value: \.summary.sortState) { row in
                 if row.docker == nil, let operationStatus = operationState(for: row.summary.id) {
                     HStack(spacing: 6) {
@@ -233,17 +306,18 @@ struct ResourceFeatureView: View {
                 }
             }.width(min: 85, ideal: 110)
             TableColumn("Ports") { row in
-                let value = row.docker?.container.ports ?? ports(row.summary.details.publishedPorts)
-                Text(value.isEmpty ? "—" : value).font(.caption.monospaced()).lineLimit(1)
-            }.width(min: 100, ideal: 150)
-            TableColumn("CPU % limit") { row in
-                if row.docker != nil { Text("—").foregroundStyle(.secondary) }
+                let value = row.docker.map { ContainerListFormat.dockerPorts($0.container.ports) } ?? ports(row.summary.details.publishedPorts)
+                if value.isEmpty || value == "—" { Text("—").foregroundStyle(.secondary) }
+                else { Text(value).font(.caption.monospaced()).lineLimit(1).truncationMode(.tail).help(value) }
+            }.width(min: 90, ideal: 130)
+            TableColumn("CPU") { row in
+                if let docker = row.docker { dockerCPUGauge(docker, isSelected: state.selection.contains(row.id)) }
                 else { containerCPUGauge(row.summary, isSelected: state.selection.contains(row.id)).help(cpuGaugeHelp(row.summary)) }
-            }.width(min: 112, ideal: 132)
+            }.width(min: 80, ideal: 100)
             TableColumn("Memory") { row in
-                if row.docker != nil { Text("—").foregroundStyle(.secondary) }
+                if let docker = row.docker { dockerMemoryGauge(docker, isSelected: state.selection.contains(row.id)) }
                 else { containerMemoryGauge(row.summary, isSelected: state.selection.contains(row.id)) }
-            }.width(min: 130, ideal: 150)
+            }.width(min: 150, ideal: 175)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contextMenu(forSelectionType: String.self) { ids in
@@ -300,7 +374,7 @@ struct ResourceFeatureView: View {
             }.width(min: 85, ideal: 100)
             TableColumn("State", value: \.sortState) { StateBadge(state: $0.state ?? "Unknown") }.width(min: 85, ideal: 110)
             TableColumn("CPUs") { Text($0.details.cpuCount.map { String($0) } ?? "—").monospacedDigit() }.width(min: 55, ideal: 70)
-            TableColumn("Memory") { Text(($0.details.memoryBytes ?? $0.details.memoryLimitBytes).map(Self.byteCount) ?? "—").monospacedDigit() }.width(min: 75, ideal: 95)
+            TableColumn("Memory") { Text(($0.details.memoryBytes ?? $0.details.memoryLimitBytes).map(Self.memoryCount) ?? "—").monospacedDigit() }.width(min: 75, ideal: 95)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).contextMenu(forSelectionType: String.self) { resourceContextMenu($0) }
     }
 
@@ -434,7 +508,7 @@ struct ResourceFeatureView: View {
     }
 
     private var resourceActionsBar: some View {
-        WorkspaceHeader(title: section.title, subtitle: summaryText, symbol: section.symbol, tint: sectionTint) {
+        WorkspaceHeader(title: section.title, subtitle: summaryText, symbol: section.symbol, tint: section.tint) {
             ViewThatFits(in: .horizontal) {
                 resourceActionControls(searchWidth: 148, compact: false)
                 resourceActionControls(searchWidth: 86, compact: true)
@@ -446,16 +520,14 @@ struct ResourceFeatureView: View {
         HStack(spacing: 8) {
             Button { Task { await refreshBrowser(force: true) } } label: { Image(systemName: "arrow.clockwise") }
                 .help("Refresh \(section.title)").accessibilityLabel("Refresh \(section.title)")
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search", text: $state.query).textFieldStyle(.plain).frame(width: searchWidth)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            TextField("Search \(section.title)", text: $state.query, prompt: Text("Search"))
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .frame(width: searchWidth)
             if section == .containers {
                 Button { state.showingProfiles = true } label: {
-                    if compact { Image(systemName: "square.stack") }
-                    else { Label("Profiles", systemImage: "square.stack") }
+                    if compact { Image(systemName: "rectangle.stack") }
+                    else { Label("Profiles", systemImage: "rectangle.stack") }
                 }
                 .help("Manage reusable environment profiles").accessibilityLabel("Manage environment profiles")
             }
@@ -465,7 +537,8 @@ struct ResourceFeatureView: View {
                 } else {
                     appleResourceMenu.disabled(section == .containers && !appleContainersAvailable)
                 }
-            } label: { Image(systemName: "ellipsis.circle") }
+            } label: { MoreActionsLabel() }
+                .moreActionsMenuStyle()
                 .help("More actions").accessibilityLabel("More resource actions")
             if section == .containers {
                 Menu {
@@ -539,26 +612,6 @@ struct ResourceFeatureView: View {
         if supportsAdvanced { Button("Advanced CLI Command…", systemImage: "terminal") { state.showingAdvanced = true } }
     }
 
-    private var sectionTint: Color {
-        switch section {
-        case .stacks: .indigo
-        case .containers: .green
-        case .images: .blue
-        case .volumes: .purple
-        case .networks: .cyan
-        case .registries: .orange
-        case .machines: .indigo
-        case .builds: .orange
-        case .compose: .indigo
-        case .kubernetes: .cyan
-        case .system: .blue
-        case .activity: .purple
-        case .logs: .teal
-        case .mlxModels: .teal
-        case .cleanup: .teal
-        }
-    }
-
     private func presentNotice(_ value: FeatureNotice) {
         withAnimation(ContainerDeskMotion.animation(reduceMotion: reduceMotion)) { state.notice = value }
     }
@@ -569,7 +622,10 @@ struct ResourceFeatureView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            Text("\(visibleItemCount) items").monospacedDigit().foregroundStyle(.secondary)
+            // The header already gives the total; the bar adds search and selection counts.
+            if !footerCountText.isEmpty {
+                Text(footerCountText).monospacedDigit().foregroundStyle(.secondary)
+            }
             snapshotState
             if section == .containers { DockerConnectionStatus(store: store.dockerContainers) }
             if let backend = store.resourceReadBackends[section] {
@@ -592,13 +648,13 @@ struct ResourceFeatureView: View {
             let stopped = states.filter { $0.contains("stopped") || $0.contains("exited") || $0 == "created" }.count
             let other = states.count - running - stopped
             let otherSummary = other > 0 ? "  ·  \(other) other" : ""
-            return "\(states.count) containers  ·  \(running) running  ·  \(stopped) stopped\(otherSummary)"
+            return "\(countLabel(states.count, "container"))  ·  \(running) running  ·  \(stopped) stopped\(otherSummary)"
         case .images:
             let groups = Dictionary(grouping: snapshot.items) { $0.details.digest ?? $0.details.imageReference ?? $0.id }
             let sizes = groups.values.compactMap { group in group.compactMap(\.details.sizeBytes).first }
             let total = sizes.reduce(0, +)
-            return "\(snapshot.items.count) images  ·  \(sizes.count == groups.count && !groups.isEmpty ? Self.byteCount(total) : "—") total"
-        default: return "\(snapshot.items.count) \(section.title.lowercased())"
+            return "\(countLabel(snapshot.items.count, "image"))  ·  \(sizes.count == groups.count && !groups.isEmpty ? Self.byteCount(total) : "—") total"
+        default: return countLabel(snapshot.items.count, section.singularNoun, section.title.lowercased())
         }
     }
 
@@ -624,7 +680,6 @@ struct ResourceFeatureView: View {
         guard let colon = leaf.lastIndex(of: ":") else { return "latest" }
         return String(leaf[leaf.index(after: colon)...])
     }
-    private func shortImageReference(_ reference: String) -> String { reference.split(separator: "/").last.map(String.init) ?? reference }
     private func ports(_ values: [PublishedPort]) -> String {
         guard !values.isEmpty else { return "—" }
         return values.map { port in
@@ -663,8 +718,8 @@ struct ResourceFeatureView: View {
         if let metric, let limit, limit > 0 {
             let utilization = Double(metric) / Double(limit)
             let warning = utilizationWarning(utilization)
-            let usageText = Self.byteCount(metric)
-            let limitText = Self.byteCount(limit)
+            let usageText = Self.memoryCount(metric)
+            let limitText = Self.memoryCount(limit)
             ResourceMetricGauge(
                 title: "Memory",
                 value: "\(usageText) / \(limitText)",
@@ -675,11 +730,47 @@ struct ResourceFeatureView: View {
                 isSelected: isSelected
             )
         } else {
-            let value = metric.map(Self.byteCount) ?? "—"
-            let limitText = limit.map(Self.byteCount) ?? "—"
+            let value = metric.map(Self.memoryCount) ?? "—"
+            let limitText = limit.map(Self.memoryCount) ?? "—"
             ResourceMetricGauge(title: "Memory", value: "\(value) / \(limitText)", fraction: nil, tint: .secondary, warning: nil, accessibilityValue: "\(resource.title), memory usage or limit unavailable", isSelected: isSelected)
         }
     }
+    @ViewBuilder private func dockerCPUGauge(_ target: DockerContainerTarget, isSelected: Bool) -> some View {
+        let name = target.container.name
+        let running = target.container.state == "running"
+        let cores = store.dockerContainers.engineCPUCount
+        if running, let metric = store.dockerContainers.stats[target.container.id]?.cpuPercent {
+            let display = DockerCPUDisplay(percent: metric, engineCPUs: cores)
+            ResourceMetricGauge(title: "CPU", value: display.value, fraction: display.engineFraction,
+                                tint: .blue, warning: nil,
+                                accessibilityValue: "\(name), \(display.description)", isSelected: isSelected)
+                .help(display.description)
+        } else {
+            ResourceMetricGauge(title: "CPU", value: "—", fraction: nil, tint: .secondary, warning: nil,
+                                accessibilityValue: running ? "\(name), measuring CPU" : "\(name), CPU usage unavailable while the container is not running",
+                                isSelected: isSelected)
+        }
+    }
+
+    @ViewBuilder private func dockerMemoryGauge(_ target: DockerContainerTarget, isSelected: Bool) -> some View {
+        let name = target.container.name
+        let sample = target.container.state == "running" ? store.dockerContainers.stats[target.container.id] : nil
+        if let usage = sample?.memoryUsageBytes, let limit = sample?.memoryLimitBytes, limit > 0 {
+            let utilization = Double(usage) / Double(limit)
+            let warning = utilizationWarning(utilization)
+            let usageText = Self.memoryCount(usage)
+            let limitText = Self.memoryCount(limit)
+            ResourceMetricGauge(title: "Memory", value: "\(usageText) / \(limitText)", fraction: min(max(utilization, 0), 1),
+                                tint: utilizationTint(utilization), warning: warning,
+                                accessibilityValue: "\(name), memory \(usageText) of \(limitText), \(formatPercent(utilization)) of its limit. \(warning ?? "Normal utilization")",
+                                isSelected: isSelected)
+                .help("Memory in use against the container’s limit, or the Docker engine’s memory when no limit is set.")
+        } else {
+            ResourceMetricGauge(title: "Memory", value: "—", fraction: nil, tint: .secondary, warning: nil,
+                                accessibilityValue: "\(name), memory usage unavailable", isSelected: isSelected)
+        }
+    }
+
     private func isRunning(_ resource: ResourceSummary) -> Bool { (resource.state ?? "").localizedCaseInsensitiveContains("running") }
     private func updateStatsTarget() {
         store.setStatsTarget(section == .containers && state.detailTab == .stats ? selected?.id : nil, forWindow: sceneID)
@@ -737,12 +828,8 @@ struct ResourceFeatureView: View {
     private func formatPercent(_ ratio: Double) -> String {
         ratio.isFinite ? String(format: "%.0f%%", ratio * 100) : "—"
     }
-    private static let byteFormatter: ByteCountFormatter = {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter
-    }()
-    private static func byteCount(_ bytes: Int64) -> String { byteFormatter.string(fromByteCount: bytes) }
+    private static func byteCount(_ bytes: Int64) -> String { fileSizeLabel(bytes) }
+    private static func memoryCount(_ bytes: Int64) -> String { memorySizeLabel(bytes) }
 
     @ViewBuilder private var snapshotState: some View {
         switch snapshot.state {
@@ -815,22 +902,32 @@ private struct ResourceNameCell: View {
     let id: String
     var isSelected = false
     var runtimeLabel: String? = nil
+    /// `.increased` only on an emphasized (key-window) selection. Hierarchical styles such as
+    /// `.primary` adapt on their own; fixed colours must switch explicitly, and must not turn
+    /// white on the light-grey highlight of an inactive window.
+    @Environment(\.backgroundProminence) private var prominence
+    private var emphasized: Bool { isSelected && prominence == .increased }
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: section.symbol).foregroundStyle(isSelected ? Color.white : Color.accentColor).frame(width: 18)
+            Image(systemName: section.symbol)
+                .foregroundStyle(emphasized ? AnyShapeStyle(.primary) : AnyShapeStyle(section.tint))
+                .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
-                    Text(title).font(.body.weight(.medium)).lineLimit(1).foregroundStyle(isSelected ? Color.white : Color.primary)
+                    // Generated names often share a long prefix and differ only at the end.
+                    Text(title).font(.body.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(.primary)
+                        .help(title)
                     if let runtimeLabel {
                         Text(runtimeLabel).font(.caption2.weight(.semibold)).fixedSize()
-                            .foregroundStyle(isSelected ? Color.white : Color.blue)
+                            .foregroundStyle(emphasized ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.blue))
                             .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(.blue.opacity(0.14), in: Capsule())
+                            .background(emphasized ? AnyShapeStyle(.white.opacity(0.22)) : AnyShapeStyle(.blue.opacity(0.14)), in: Capsule())
                     }
                     if item.details.isDefault == true { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
                 }
-                if item.id != item.title { Text(id).font(.caption.monospaced()).foregroundStyle(isSelected ? Color.white.opacity(0.8) : Color.secondary).lineLimit(1) }
+                if item.id != item.title { Text(id).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1) }
             }
         }
         .contentShape(Rectangle())
@@ -908,7 +1005,7 @@ private extension ResourceSummary {
 extension ContainerSection {
     var symbol: String {
         switch self {
-        case .stacks: "square.stack.3d.up.fill"
+        case .stacks: "rectangle.3.group"
         case .containers: "shippingbox"
         case .images: "square.stack.3d.up"
         case .builds: "hammer"
@@ -916,13 +1013,43 @@ extension ContainerSection {
         case .networks: "point.3.connected.trianglepath.dotted"
         case .registries: "person.badge.key"
         case .machines: "desktopcomputer"
-        case .compose: "square.3.layers.3d"
-        case .kubernetes: "ship"
+        case .compose: "square.stack.3d.forward.dottedline"
+        case .kubernetes: "helm"
         case .system: "gearshape.2"
         case .activity: "clock.arrow.circlepath"
         case .logs: "text.alignleft"
         case .mlxModels: "cpu"
         case .cleanup: "sparkles"
+        }
+    }
+
+    /// Lower-case singular for counts, e.g. "1 registry".
+    var singularNoun: String {
+        switch self {
+        case .registries: "registry"
+        case .mlxModels: "model"
+        default: String(title.lowercased().dropLast())
+        }
+    }
+
+    /// Shared by the sidebar icon and the page header so each destination keeps one identity.
+    var tint: Color {
+        switch self {
+        case .stacks: .indigo
+        case .containers: .blue
+        case .images: .cyan
+        case .volumes: .purple
+        case .networks: .teal
+        case .registries: .orange
+        case .builds: .orange
+        case .compose: .teal
+        case .kubernetes: .blue
+        case .machines: .purple
+        case .logs: .teal
+        case .system: .gray
+        case .cleanup: .mint
+        case .activity: .gray
+        case .mlxModels: .indigo
         }
     }
 }
@@ -935,21 +1062,25 @@ private struct ResourceMetricGauge: View {
     let warning: String?
     let accessibilityValue: String
     var isSelected = false
+    @Environment(\.backgroundProminence) private var prominence
+    private var emphasized: Bool { isSelected && prominence == .increased }
 
     var body: some View {
         HStack(spacing: 5) {
             openRing
             Text(value)
-                .font(.system(.caption2, design: .rounded, weight: .medium))
+                .font(.system(.caption, design: .rounded, weight: .medium))
                 .monospacedDigit()
                 .lineLimit(1)
-                .minimumScaleFactor(0.72)
-                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(.primary)
             if let warning {
-                Text(warning)
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
-                    .lineLimit(1)
+                // A symbol fits narrow columns where an 8 pt word was clipped, and keeps the
+                // warning from relying on ring colour alone.
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(emphasized ? AnyShapeStyle(.primary) : AnyShapeStyle(tint))
+                    .help("\(warning) \(title.lowercased()) use against the configured limit")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -962,7 +1093,7 @@ private struct ResourceMetricGauge: View {
         ZStack {
             Circle()
                 .trim(from: 0, to: 0.75)
-                .stroke((isSelected ? Color.white : Color.secondary).opacity(isSelected ? 0.42 : 0.18), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .stroke(emphasized ? AnyShapeStyle(.white.opacity(0.42)) : AnyShapeStyle(.quaternary), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                 .rotationEffect(.degrees(135))
             if let fraction, fraction.isFinite {
                 let clamped = min(max(fraction, 0), 1)
@@ -974,12 +1105,12 @@ private struct ResourceMetricGauge: View {
                 }
             }
         }
-        .frame(width: 28, height: 28)
+        .frame(width: 22, height: 22)
         .accessibilityHidden(true)
     }
 
     private var displayTint: Color {
-        guard isSelected else { return tint }
+        guard emphasized else { return tint }
         // Keep elevated and high readings recognizable; use a high-contrast
         // neutral ring for normal usage on the native blue selection row.
         return warning == nil ? .white : tint

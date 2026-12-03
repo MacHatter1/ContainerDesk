@@ -41,7 +41,7 @@ struct CleanupFeatureView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceHeader(title: "Cleanup", subtitle: "Review unused resources before removing them", symbol: "sparkles.rectangle.stack", tint: .teal) {
+            WorkspaceHeader(title: "Cleanup", subtitle: "Review unused resources before removing them", symbol: ContainerSection.cleanup.symbol, tint: ContainerSection.cleanup.tint) {
                 ViewThatFits(in: .horizontal) {
                     HStack {
                         if store.isRemoving {
@@ -139,14 +139,14 @@ struct CleanupFeatureView: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
                     storageCard("Containers", usage.containers, symbol: "shippingbox")
-                    storageCard("Images", usage.images, symbol: "cube")
+                    storageCard("Images", usage.images, symbol: ContainerSection.images.symbol)
                     storageCard("Volumes", usage.volumes, symbol: "externaldrive")
                     storageTotal(usage.total)
                 }
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
                     GridRow {
                         storageCard("Containers", usage.containers, symbol: "shippingbox")
-                        storageCard("Images", usage.images, symbol: "cube")
+                        storageCard("Images", usage.images, symbol: ContainerSection.images.symbol)
                     }
                     GridRow {
                         storageCard("Volumes", usage.volumes, symbol: "externaldrive")
@@ -165,7 +165,7 @@ struct CleanupFeatureView: View {
                 .font(.title3.weight(.semibold))
             Text("\(usage.active.map { String($0) } ?? "—") active")
                 .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-            Text("\(usage.reclaimable.map { byteLabel($0) } ?? "—") reclaimable")
+            Text(usage.reclaimable == 0 ? "Nothing reclaimable" : "\(usage.reclaimable.map { byteLabel($0) } ?? "—") reclaimable")
                 .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
@@ -205,10 +205,10 @@ struct CleanupFeatureView: View {
                     ProgressView("Scanning runtime resources…")
                         .frame(maxWidth: .infinity, minHeight: 230)
                 } else if scan == nil {
-                    FeatureEmptyState(title: "Ready to scan", message: "Scan reads runtime storage and checks each resource for active references.", symbol: "sparkles.rectangle.stack")
+                    FeatureEmptyState(title: "Ready to Scan", message: "Scan reads runtime storage and checks each resource for active references.", symbol: "sparkles.rectangle.stack")
                         .frame(maxWidth: .infinity, minHeight: 230)
                 } else if filteredCandidates.isEmpty {
-                    FeatureEmptyState(title: searchText.isEmpty ? "No cleanup candidates" : "No matches", message: searchText.isEmpty ? "The scan found no eligible unused resources." : "Try a different name, ID, or category.", symbol: "checkmark.circle")
+                    FeatureEmptyState(title: searchText.isEmpty ? "No Cleanup Candidates" : "No Matches", message: searchText.isEmpty ? "The scan found no eligible unused resources." : "Try a different name, ID, or category.", symbol: "checkmark.circle")
                         .frame(maxWidth: .infinity, minHeight: 230)
                 } else {
                     VStack(spacing: 0) {
@@ -285,10 +285,12 @@ struct CleanupFeatureView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(candidate.title).font(.body.weight(.medium)).lineLimit(1)
                     Text(candidate.reason).font(.callout).foregroundStyle(.secondary).lineLimit(2)
-                    Text(candidate.resourceID).font(.caption.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
+                    if candidate.resourceID != candidate.title {
+                        Text(candidate.resourceID).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
                 }
                 Spacer(minLength: 8)
-                if let bytes = candidate.sizeBytes { Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)).font(.callout.monospacedDigit()).foregroundStyle(.secondary) }
+                if let bytes = candidate.sizeBytes { Text(fileSizeLabel(bytes)).font(.callout.monospacedDigit()).foregroundStyle(.secondary) }
             }
         }
         .toggleStyle(.checkbox)
@@ -307,12 +309,12 @@ struct CleanupFeatureView: View {
             Text("The selected resources will be checked again immediately before each removal.")
                 .foregroundStyle(.secondary)
             InlineNotice(message: "Removal is permanent. Removing a container deletes its writable-layer data, and removing a volume permanently deletes its stored data.", kind: .warning)
-            Text("\(reviewSelection.count) exact resources")
+            Text(countLabel(reviewSelection.count, "exact resource"))
                 .font(.headline)
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(CleanupCategory.allCases, id: \.self) { category in
                     let count = reviewSelection.filter { $0.category == category }.count
-                    if count > 0 { Label("\(count) \(category.title.lowercased())", systemImage: category.symbol) }
+                    if count > 0 { Label(countLabel(count, String(category.title.lowercased().dropLast()), category.title.lowercased()), systemImage: category.symbol) }
                 }
             }
             ScrollView {
@@ -323,11 +325,13 @@ struct CleanupFeatureView: View {
                                 Text(candidate.title).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 8)
                                 if let bytes = candidate.sizeBytes {
-                                    Text("Est. \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+                                    Text("Est. \(fileSizeLabel(bytes))")
                                         .foregroundStyle(.secondary).fixedSize()
                                 }
                             }
-                            Text(candidate.resourceID).font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            if candidate.resourceID != candidate.title {
+                                Text(candidate.resourceID).font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
                             Text(candidate.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         .font(.callout)
@@ -364,7 +368,7 @@ struct CleanupFeatureView: View {
             VStack(alignment: .leading, spacing: 8) {
                 resultCounts(removed: removed, skipped: skipped, failed: failed, unverified: unverified, pending: pending)
                 if let bytes = report.measuredDiskReductionBytes {
-                    Text("Measured runtime storage reduction: \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+                    Text("Measured runtime storage reduction: \(fileSizeLabel(bytes))")
                         .font(.callout).foregroundStyle(.secondary)
                 } else {
                     Text("Storage reduction could not be measured from the runtime response.")
@@ -441,6 +445,6 @@ struct CleanupFeatureView: View {
 
     private func byteLabel(_ value: Int64?) -> String {
         guard let value else { return "—" }
-        return ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+        return fileSizeLabel(value)
     }
 }

@@ -267,6 +267,25 @@ struct ResourceActionOperationTests {
         #expect(await fixture.client.listRequests().count == 3)
     }
 
+    @MainActor @Test(arguments: [false, true])
+    func stackRejectsAReplacementBeforeEitherRestartPhase(replacedAfterStop: Bool) async throws {
+        let fixture = try makeStore()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let identity = ResourceInstanceIdentity.creationTime(seconds: 1_700_000_000, nanoseconds: 0, fractionalDigits: 0)
+        let workspace = StackWorkspace(id: "stack", title: "Web", grouping: .managed(stackID: UUID()),
+            containers: [.init(id: "web", title: "Web", state: "running", instanceIdentity: identity)],
+            runningCount: 1, stoppedCount: 0, otherCount: 0)
+        let plan = StackWorkspaceFeatureView.PendingStackAction(action: .restart, workspace: workspace,
+            runtimeScope: fixture.store.managedStacks.runtimeScope, runtime: fixture.store.captureReviewedRuntime())
+        let original = inventoryJSON(section: .containers, id: "web", identity: identity)
+        let replacement = inventoryJSON(section: .containers, id: "web",
+            identity: .creationTime(seconds: 1_700_000_001, nanoseconds: 0, fractionalDigits: 0))
+        await fixture.client.setListResponses(replacedAfterStop ? [original, replacement] : [replacement], section: .containers)
+        await #expect(throws: ResourceActionPreflightError.self) { try await plan.executeCommands(using: fixture.store) {} }
+        #expect(await fixture.client.requests() == (replacedAfterStop ? [["stop", "--", "web"]] : []))
+        #expect(fixture.store.operations.count == (replacedAfterStop ? 1 : 0))
+    }
+
     @MainActor @Test func missingDuplicateAndUnreadableFreshInventoriesRejectBeforeDispatch() async throws {
         let fixture = try makeStore()
         defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }

@@ -51,6 +51,31 @@ struct ActivityAvailabilityTests {
         #expect(store.operations.contains { $0.title == "Recorded operation" && $0.state == .succeeded })
     }
 
+    @MainActor @Test func sortingOperationColumnReordersVisibleActivity() async throws {
+        _ = NativeTestApplication.shared
+        let store = AppStore(client: ActivityUnavailableCLI())
+        for title in ["Alpha", "Zulu"] {
+            _ = try await store.execute(.init(arguments: ["logs", "fixture"]), title: title)
+        }
+        let host = NSHostingView(rootView: ActivityFeatureView(store: store))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1_100, height: 720), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        try await wait(host) { tables(host).contains { $0.numberOfRows == 2 } }
+        let table = try #require(tables(host).first { $0.numberOfRows == 2 })
+        func firstRowShows(_ title: String) -> Bool {
+            guard let cell = table.view(atColumn: 0, row: 0, makeIfNecessary: true) else { return false }
+            return nodes(cell).contains { text($0).contains(title) }
+        }
+        try await wait(host) { firstRowShows("Zulu") }
+        let sort = try #require(table.tableColumns.first?.sortDescriptorPrototype)
+        table.sortDescriptors = [sort]
+        try await wait(host) { firstRowShows("Alpha") }
+        table.sortDescriptors = [try #require(sort.reversedSortDescriptor as? NSSortDescriptor)]
+        try await wait(host) { firstRowShows("Zulu") }
+    }
+
     @MainActor private func wait(_ host: NSView, until predicate: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while !predicate(), ContinuousClock.now < deadline {

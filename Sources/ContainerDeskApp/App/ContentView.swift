@@ -15,6 +15,17 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
+    /// `initialSection` applies only when the scene has no saved page (new windows, previews, tests).
+    /// Tests can pass `resourceStates` to drive a page's selection and detail tab.
+    init(store: AppStore, mlxStore: MLXStore, externalMLXStore: ExternalMLXStore, initialSection: ContainerSection = .containers,
+         resourceStates: ResourceFeatureStateCache = ResourceFeatureStateCache()) {
+        self.store = store
+        self.mlxStore = mlxStore
+        self.externalMLXStore = externalMLXStore
+        _selectedRawValue = SceneStorage(wrappedValue: initialSection.rawValue, "containerDesk.selectedSection")
+        _resourceStates = State(initialValue: resourceStates)
+    }
+
     private var cleanupNavigation: CleanupNavigationAction {
         CleanupNavigationAction { category in
             navigate(to: .cleanup, category: category)
@@ -38,25 +49,6 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Image(systemName: "shippingbox.fill")
-                        .font(.title2.weight(.medium))
-                        .foregroundStyle(.tint)
-                        .frame(width: 38, height: 38)
-                        .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("ContainerDesk")
-                            .font(.headline)
-                        Text("Local workspace")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 12)
-
                 ContainerSidebarList(selection: selection)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 

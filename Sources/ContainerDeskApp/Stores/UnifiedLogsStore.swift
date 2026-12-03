@@ -16,6 +16,7 @@ final class UnifiedLogsStore {
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var generations: [String: UUID] = [:]
     @ObservationIgnored private var publishTask: Task<Void, Never>?
+    @ObservationIgnored private var selectedIDs = Set<String>()
     @ObservationIgnored private var openedIDs = Set<String>()
 
     init() {
@@ -25,11 +26,13 @@ final class UnifiedLogsStore {
     }
 
     func configure(ids: Set<String>, client: any ContainerClient) {
-        for id in Array(tasks.keys) where !ids.contains(id) { stop(id) }
-        for id in ids where tasks[id] == nil { start(id, client: client) }
+        for id in selectedIDs.subtracting(ids) { stop(id) }
+        for id in ids.subtracting(selectedIDs) { start(id, client: client) }
+        selectedIDs = ids
     }
 
     func retry(id: String, client: any ContainerClient) {
+        guard selectedIDs.contains(id) else { return }
         stop(id)
         start(id, client: client)
     }
@@ -40,7 +43,8 @@ final class UnifiedLogsStore {
     }
 
     func stop() {
-        for id in Array(tasks.keys) { stop(id) }
+        for id in selectedIDs { stop(id) }
+        selectedIDs.removeAll()
         publishTask?.cancel()
         publishTask = nil
         if !isPaused { publish() }
@@ -74,7 +78,7 @@ final class UnifiedLogsStore {
                     }
                 }
             } catch {
-                if !Task.isCancelled, self?.generations[id] == generation { self?.errors[id] = error.localizedDescription }
+                if !Task.isCancelled, self?.generations[id] == generation { self?.errors[id] = ContainerLogBuffer.sanitizedText(error.localizedDescription) }
             }
             guard let self, self.generations[id] == generation else { return }
             if self.errors[id] == nil { self.errors[id] = "Log stream ended. Reconnect to continue collecting." }

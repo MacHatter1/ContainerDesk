@@ -22,8 +22,15 @@ public struct ContainerLogBuffer: Sendable {
     private var head = 0
     public private(set) var discardedCount = 0
     private struct Source: Hashable { let id: String; let stderr: Bool }
-    private var partials: [Source: String] = [:]
-    private var escapeStates: [Source: LogEscapeFilter] = [:]
+    private struct PipeState {
+        var line = ""
+        var escapes = LogEscapeFilter()
+        var awaitingCredentialValue = false
+        var discardingLine: Bool
+    }
+    private var pipes: [Source: PipeState] = [:]
+    // If a pipe's state was evicted, its next chunk may begin halfway through a credential.
+    private var lostPipeState = false
     private var nextID = 0
     private var byteCount = 0
     private var partialByteCount = 0
@@ -39,53 +46,59 @@ public struct ContainerLogBuffer: Sendable {
 
     public mutating func append(_ chunk: String, containerID: String, stderr: Bool = false, at date: Date = .now) {
         let key = Source(id: containerID, stderr: stderr)
-        var escapes = escapeStates.removeValue(forKey: key) ?? LogEscapeFilter()
-        var line = partials.removeValue(forKey: key) ?? ""
-        var lineBytes = line.utf8.count
+        var pipe = pipes.removeValue(forKey: key) ?? PipeState(discardingLine: lostPipeState)
+        var lineBytes = pipe.line.utf8.count
         partialByteCount -= lineBytes
         // Iterate scalars, not Characters: a grapheme can contain unbounded combining marks.
-        // Flush oversized lines incrementally, before allocating a concatenated full line.
+        // After truncation, ignore the continuation: its credential key may be in the lost prefix.
         for scalar in chunk.unicodeScalars {
-            guard let scalar = escapes.visible(scalar) else { continue }
+            guard let scalar = pipe.escapes.visible(scalar) else { continue }
             if scalar == "\n" {
-                appendLine(line, containerID: containerID, stderr: stderr, at: date)
-                line = ""; lineBytes = 0
+                if !pipe.discardingLine { appendLine(pipe.line, awaitingValue: &pipe.awaitingCredentialValue, containerID: containerID, stderr: stderr, at: date) }
+                pipe.discardingLine = false
+                pipe.line = ""; lineBytes = 0
                 continue
             }
+            if pipe.discardingLine { continue }
             let count = scalar.utf8.count
             if lineBytes + count > maxLineBytes {
-                if !line.isEmpty { appendLine(line, containerID: containerID, stderr: stderr, at: date) }
-                line = ""; lineBytes = 0
+                if !pipe.line.isEmpty { appendLine(pipe.line, awaitingValue: &pipe.awaitingCredentialValue, containerID: containerID, stderr: stderr, at: date, truncated: true) }
+                pipe.line = ""; lineBytes = 0
+                pipe.discardingLine = true
+                discardedCount += 1
+                continue
             }
-            guard count <= maxLineBytes else { continue }
-            line.unicodeScalars.append(scalar)
+            pipe.line.unicodeScalars.append(scalar)
             lineBytes += count
         }
-        if !line.isEmpty { partials[key] = line; partialByteCount += lineBytes }
-        if !escapes.isGround { escapeStates[key] = escapes }
-        while escapeStates.count > maxEntries, let evicted = escapeStates.keys.first {
-            escapeStates.removeValue(forKey: evicted)
-            discardedCount += 1
+        if lostPipeState || pipe.discardingLine || pipe.awaitingCredentialValue || !pipe.line.isEmpty || !pipe.escapes.isGround {
+            pipes[key] = pipe
+            partialByteCount += lineBytes
         }
         trim()
     }
 
     public mutating func finish(containerID: String, at date: Date = .now) {
         for stderr in [false, true] {
-            escapeStates.removeValue(forKey: Source(id: containerID, stderr: stderr))
-            if let text = partials.removeValue(forKey: Source(id: containerID, stderr: stderr)) {
-                partialByteCount -= text.utf8.count
-                appendLine(text, containerID: containerID, stderr: stderr, at: date)
+            let source = Source(id: containerID, stderr: stderr)
+            if var pipe = pipes.removeValue(forKey: source), !pipe.line.isEmpty {
+                partialByteCount -= pipe.line.utf8.count
+                appendLine(pipe.line, awaitingValue: &pipe.awaitingCredentialValue, containerID: containerID, stderr: stderr, at: date)
             }
         }
     }
 
     public mutating func finishAll(at date: Date = .now) {
-        for id in Set(partials.keys.map(\.id) + escapeStates.keys.map(\.id)).sorted() { finish(containerID: id, at: date) }
+        for id in Set(pipes.keys.map(\.id)).sorted() { finish(containerID: id, at: date) }
+        lostPipeState = false
     }
 
-    private mutating func appendLine(_ text: String, containerID: String, stderr: Bool, at date: Date) {
-        let message = text
+    private mutating func appendLine(_ text: String, awaitingValue: inout Bool, containerID: String, stderr: Bool, at date: Date, truncated: Bool = false) {
+        var message = SensitiveMetadataKey.redactingAssignment(in: text, awaitingValue: &awaitingValue)
+        if truncated && maxLineBytes >= 3 {
+            while message.utf8.count > maxLineBytes - 3 { message.unicodeScalars.removeLast() }
+            message += "…"
+        }
         storage.append(ContainerLogEntry(id: nextID, containerID: containerID, receivedAt: date, message: message, isStandardError: stderr))
         nextID += 1
         revision.mutation &+= 1
@@ -106,10 +119,32 @@ public struct ContainerLogBuffer: Sendable {
             head = 0
         }
         // Pending lines from many quiet sources must also fit in the session budget.
-        while partialByteCount > maxBytes, let key = partials.keys.first, let text = partials.removeValue(forKey: key) {
-            partialByteCount -= text.utf8.count
+        while pipes.count > maxEntries || partialByteCount > maxBytes {
+            guard let key = pipes.keys.first, let evicted = pipes.removeValue(forKey: key) else { break }
+            partialByteCount -= evicted.line.utf8.count
+            lostPipeState = true
             discardedCount += 1
         }
+    }
+
+    /// Consume completed rows while retaining unfinished stdout/stderr for the next read.
+    public mutating func takeText() -> String {
+        guard count > 0 else { return "" }
+        let text = storage[head...].map { $0!.message }.joined(separator: "\n") + "\n"
+        storage.removeAll(keepingCapacity: true)
+        head = 0
+        byteCount = 0
+        revision.mutation &+= 1
+        return text
+    }
+
+    public static func sanitizedText(_ text: String) -> String {
+        var buffer = ContainerLogBuffer()
+        buffer.append(text, containerID: "")
+        buffer.finish(containerID: "")
+        var rendered = buffer.takeText()
+        if text.utf8.last != UInt8(ascii: "\n") && !rendered.isEmpty { rendered.removeLast() }
+        return rendered
     }
 
     public static func export(_ entries: [ContainerLogEntry]) -> String {

@@ -18,7 +18,7 @@ struct LimitsRecoverySheet: View {
 
         var title: String {
             switch self {
-            case .remove(let sessions): "Permanently remove \(sessions.count) recovery sessions?"
+            case .remove(let sessions): "Permanently remove \(countLabel(sessions.count, "recovery session"))?"
             case .restore(let review): "Restore \(review.backup.containerID)?"
             }
         }
@@ -37,7 +37,7 @@ struct LimitsRecoverySheet: View {
             let (total, overflow) = sum.addingReportingOverflow(item.allocatedBytes)
             return overflow ? .max : total
         }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return fileSizeLabel(bytes)
     }
 
     var body: some View {
@@ -69,7 +69,7 @@ struct LimitsRecoverySheet: View {
                         }
                     }.padding(.vertical, 4)
                 }
-                Text("Selected: \(selectedSessions.count) sessions · up to \(allocatedSize(selectedSessions)) allocated. Shared APFS clone blocks may reduce the space actually reclaimed.")
+                Text("Selected: \(countLabel(selectedSessions.count, "session")) · up to \(allocatedSize(selectedSessions)) allocated. Shared APFS clone blocks may reduce the space actually reclaimed.")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(Array(results.enumerated()), id: \.offset) { _, result in
                     Text("\(result.sessionID): \(result.message)").font(.caption).textSelection(.enabled)

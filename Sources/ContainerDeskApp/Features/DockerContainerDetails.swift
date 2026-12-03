@@ -25,32 +25,83 @@ struct DockerConnectionStatus: View {
     }
 }
 
+/// Laid out like the Apple container details: an identity header with actions, then a
+/// grouped list, so the two engines read the same in one table.
 struct DockerContainerDetails: View {
     let target: DockerContainerTarget
     let app: AppStore
     let state: ResourceFeatureState
 
+    private var container: DockerContainer { target.container }
+
     var body: some View {
-        ScrollView {
-            AccentPanel(title: target.container.name, symbol: "shippingbox.fill", tint: .blue) {
-                Text("Docker · \(target.connection.endpoint.label)").foregroundStyle(.secondary)
-                HStack { DockerContainerButtons(target: target, app: app, state: state) }
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    detail("Status", target.container.status)
-                    detail("Image", target.container.image)
-                    detail("ID", target.container.id)
-                    detail("Ports", target.container.ports)
-                    detail("Networks", target.container.networks)
+        VStack(spacing: 0) {
+            header
+            Divider()
+            Form {
+                Section {
+                    LabeledContent("Status", value: container.status.isEmpty ? "—" : container.status)
+                    LabeledContent("Image", value: container.image)
+                    LabeledContent("Ports", value: ports)
+                    LabeledContent("Networks", value: container.networks.isEmpty ? "—" : container.networks)
                 }
-            }.padding(14)
+                if container.state == "running" {
+                    Section("Usage") {
+                        LabeledContent("CPU", value: cpuText)
+                        LabeledContent("Memory", value: memoryText)
+                    }
+                }
+                Section("Identity") {
+                    LabeledContent("ID") {
+                        Text(container.id).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                    }
+                    LabeledContent("Engine", value: target.connection.endpoint.label)
+                }
+            }
+            .formStyle(.grouped)
+            .textSelection(.enabled)
         }
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private func detail(_ label: String, _ value: String) -> some View {
-        GridRow {
-            Text(label).foregroundStyle(.secondary)
-            Text(value.isEmpty ? "—" : value).textSelection(.enabled)
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(systemName: ContainerSection.containers.symbol).font(.title2).foregroundStyle(.tint)
+                .frame(width: 36, height: 36).background(.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(container.name).font(.headline).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    StateBadge(state: container.state).fixedSize()
+                    Spacer(minLength: 0)
+                }
+                Text("Docker · \(target.connection.endpoint.label)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(-1)
+            HStack(spacing: 8) { DockerContainerButtons(target: target, app: app, state: state) }
+                .buttonStyle(.bordered)
+                .fixedSize()
         }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+    }
+
+    private var ports: String {
+        let formatted = ContainerListFormat.dockerPorts(container.ports)
+        return formatted.isEmpty ? "None published" : formatted
+    }
+
+    private var sample: DockerContainerStats? { app.dockerContainers.stats[container.id] }
+
+    private var cpuText: String {
+        guard let percent = sample?.cpuPercent else { return "Measuring…" }
+        return DockerCPUDisplay(percent: percent, engineCPUs: app.dockerContainers.engineCPUCount).description
+    }
+
+    private var memoryText: String {
+        guard let usage = sample?.memoryUsageBytes else { return "Measuring…" }
+        guard let limit = sample?.memoryLimitBytes, limit > 0 else { return memorySizeLabel(usage) }
+        let percent = Int((Double(usage) / Double(limit) * 100).rounded())
+        return "\(memorySizeLabel(usage)) of \(memorySizeLabel(limit)) (\(percent)%)"
     }
 }
 
@@ -126,7 +177,7 @@ struct DockerContainerPresentations: ViewModifier {
     }
 }
 
-private struct DockerRunSheet: View {
+struct DockerRunSheet: View {
     let app: AppStore
     let connection: DockerEngineConnection
     let onRun: (String) -> Void
@@ -208,15 +259,14 @@ private struct DockerLogsSheet: View {
             error = nil
             do {
                 let result = try await app.dockerContainers.logs(for: container, connection: connection, app: app)
-                let request = container.logsRequest(on: connection.endpoint)
-                var text = result.standardOutput
+                var text = ContainerLogBuffer.sanitizedText(result.standardOutput)
                 if !result.standardError.isEmpty {
                     if !text.isEmpty { text += "\n\nStandard error\n" }
-                    text += result.standardError
+                    text += ContainerLogBuffer.sanitizedText(result.standardError)
                 }
                 if result.outputTruncated { text += "\n(Output truncated.)" }
-                output = request.sanitizeOutput(text)
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                output = text
+            } catch { if !Task.isCancelled { self.error = ContainerLogBuffer.sanitizedText(error.localizedDescription) } }
         }
     }
 }
