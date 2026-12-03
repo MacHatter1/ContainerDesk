@@ -18,7 +18,7 @@ public enum CleanupCategory: String, CaseIterable, Sendable, Hashable {
     public var symbol: String {
         switch self {
         case .containers: "shippingbox"
-        case .images: "cube"
+        case .images: "square.stack.3d.up"
         case .networks: "point.3.connected.trianglepath.dotted"
         case .volumes: "externaldrive"
         }

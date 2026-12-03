@@ -40,6 +40,7 @@ struct StackWorkspaceFeatureView: View {
         let containerIDs: Set<String>
         let runningCount: Int
         let commands: [StackWorkspaceCommand]
+        private let targets: [ResourceSummary]
         let runtimeScope: String
         let runtime: AppStore.ReviewedRuntime
 
@@ -50,6 +51,8 @@ struct StackWorkspaceFeatureView: View {
             containerIDs = Set(workspace.containers.map(\.id))
             runningCount = workspace.runningCount
             commands = StackWorkspaceCatalog.plan(action, for: workspace)
+            let targetIDs = Set(commands.compactMap { $0.arguments.last })
+            targets = workspace.containers.filter { targetIDs.contains($0.id) }
             self.runtimeScope = runtimeScope
             self.runtime = runtime
         }
@@ -67,6 +70,18 @@ struct StackWorkspaceFeatureView: View {
             case .stop: runningCount == 1 ? "The running container in this stack will stop gracefully." : "All \(runningCount) running containers in this stack will stop gracefully."
             case .restart: runningCount == 1 ? "The running container in this stack will stop, then start again." : "All \(runningCount) running containers in this stack will stop, then those containers will start again."
             case .start: "Stopped containers in this stack will start."
+            }
+        }
+
+        @MainActor func executeCommands(using store: AppStore, validateMembership: () throws -> Void) async throws {
+            guard Set(targets.map(\.id)).count == targets.count else { throw ResourceActionPreflightError.unverifiable }
+            for command in commands {
+                try validateMembership()
+                let phase = command.phase == .stop ? "Stop" : "Start"
+                _ = try await store.executeReviewedResourceAction(
+                    CommandRequest(arguments: command.arguments), title: "\(phase) Stack · \(workspaceTitle)",
+                    section: .containers, resources: targets, reviewedRuntime: runtime
+                )
             }
         }
 
@@ -98,17 +113,20 @@ struct StackWorkspaceFeatureView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceHeader(title: "Stacks", subtitle: "Operate related containers together", symbol: "square.stack.3d.up.fill", tint: .indigo) {
-                TextField("Search stacks and containers", text: $searchText)
+            WorkspaceHeader(title: "Stacks", subtitle: "Operate related containers together", symbol: ContainerSection.stacks.symbol, tint: ContainerSection.stacks.tint) {
+                // Same order as the resource pages: refresh, search, then the primary action.
+                Button { Task { await refreshWorkspaceResources(force: true) } } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Refresh Stacks").accessibilityLabel("Refresh Stacks")
+                    .disabled(isRunningAction)
+                TextField("Search stacks and containers", text: $searchText, prompt: Text("Search"))
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 120, idealWidth: 200, maxWidth: 260)
                     .accessibilityLabel("Search stacks and containers")
-                Button("New Stack", systemImage: "plus") { editorRequest = StackEditorRequest() }
-                    .disabled(isRunningAction || store.managedStacks.loadError != nil)
-                Button("Refresh", systemImage: "arrow.clockwise") {
-                    Task { await refreshWorkspaceResources(force: true) }
+                Button { editorRequest = StackEditorRequest() } label: {
+                    Label("New Stack", systemImage: "plus").fontWeight(.semibold)
                 }
-                .disabled(isRunningAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(isRunningAction || store.managedStacks.loadError != nil)
             }
 
             if let error = store.managedStacks.loadError {
@@ -125,7 +143,7 @@ struct StackWorkspaceFeatureView: View {
 
             if workspaces.isEmpty {
                 ContentUnavailableView {
-                    Label("No Stacks Yet", systemImage: "square.stack.3d.up")
+                    Label("No Stacks Yet", systemImage: ContainerSection.stacks.symbol)
                 } description: {
                     Text("Create a stack, then add existing containers or run new ones into it. Shared project labels are also discovered automatically.")
                 } actions: {
@@ -223,7 +241,7 @@ struct StackWorkspaceFeatureView: View {
             ForEach(filteredWorkspaces) { workspace in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
-                        Image(systemName: "square.stack.3d.up.fill")
+                        Image(systemName: ContainerSection.stacks.symbol)
                             .foregroundStyle(workspace.allowsLifecycleActions ? .indigo : .secondary)
                         Text(workspace.title)
                             .font(.body.weight(.medium))
@@ -289,7 +307,7 @@ struct StackWorkspaceFeatureView: View {
 
     private func identity(_ workspace: StackWorkspace) -> some View {
         HStack(spacing: 11) {
-            Image(systemName: "square.stack.3d.up.fill")
+            Image(systemName: ContainerSection.stacks.symbol)
                 .font(.title2)
                 .foregroundStyle(.indigo)
                 .frame(width: 38, height: 38)
@@ -313,12 +331,10 @@ struct StackWorkspaceFeatureView: View {
                     .disabled(!canOperate(workspace) || isRunningAction || workspace.runningCount == 0)
                 Button("Stop", systemImage: "stop.fill", role: .destructive) { request(.stop, workspace) }
                     .disabled(!canOperate(workspace) || isRunningAction || workspace.runningCount == 0)
-                Menu {
-                    Button("Review Cleanup…", systemImage: "sparkles") { openCleanup() }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .help("Review stack cleanup")
+                // A one-item menu hid its only action behind an extra click.
+                Button { openCleanup() } label: { Image(systemName: ContainerSection.cleanup.symbol) }
+                    .help("Review stack cleanup")
+                    .accessibilityLabel("Review stack cleanup")
             }
             StackManagementActions(stack: managedStack(for: workspace), disabled: isRunningAction || store.managedStacks.loadError != nil) {
                 let original = managedStack(for: workspace)
@@ -372,7 +388,7 @@ struct StackWorkspaceFeatureView: View {
                 }
 
                 if !workspace.images.isEmpty {
-                    relatedResources(title: "Images", symbol: "square.stack.3d.up", resources: workspace.images)
+                    relatedResources(title: "Images", symbol: ContainerSection.images.symbol, resources: workspace.images)
                 }
                 if !workspace.networks.isEmpty {
                     relatedResources(title: "Networks", symbol: "point.3.connected.trianglepath.dotted", resources: workspace.networks)
@@ -447,10 +463,13 @@ struct StackWorkspaceFeatureView: View {
                 ForEach(resources) { resource in
                     HStack(spacing: 8) {
                         Image(systemName: symbol).foregroundStyle(.secondary)
-                        Text(resource.title).lineLimit(1)
+                        // An image reference already contains its repository title, so show it once.
+                        let reference = resource.details.imageReference
+                        let name = reference.map { $0.hasPrefix(resource.title) ? $0 : resource.title } ?? resource.title
+                        Text(name).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                         Spacer()
-                        if let detail = resource.details.imageReference ?? resource.details.driver {
-                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        if let detail = name == reference ? resource.details.sizeBytes.map({ fileSizeLabel($0) }) : (reference ?? resource.details.driver) {
+                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).monospacedDigit()
                         }
                     }
                     .font(.callout)
@@ -495,8 +514,9 @@ struct StackWorkspaceFeatureView: View {
     }
 
     private func updateVisibleLogText() {
+        let names = (selectedWorkspace?.containers ?? []).reduce(into: [String: String]()) { $0[$1.id] = $1.title }
         visibleLogText = logBuffer.entries
-            .map { "[\($0.containerID)] \($0.message)" }
+            .map { "[\(names[$0.containerID] ?? $0.containerID)] \($0.message)" }
             .filter { logSearch.isEmpty || $0.localizedCaseInsensitiveContains(logSearch) }
             .joined(separator: "\n")
     }
@@ -560,15 +580,10 @@ struct StackWorkspaceFeatureView: View {
         actionError = nil
         defer { isRunningAction = false }
         do {
-            for command in review.commands {
+            try await review.executeCommands(using: store) {
                 guard store.managedStacks.runtimeScope == review.runtimeScope else { throw ManagedStackError.runtimeChanged }
                 guard let current = workspaces.first(where: { $0.id == workspaceID }),
                       Set(current.containers.map(\.id)) == expectedContainerIDs else { throw ManagedStackError.staleStack }
-                let phaseName = command.phase == .stop ? "Stop" : "Start"
-                _ = try await store.execute(
-                    CommandRequest(arguments: command.arguments),
-                    title: "\(phaseName) Stack · \(review.workspaceTitle)", reviewedRuntime: review.runtime
-                )
             }
             guard store.managedStacks.runtimeScope == review.runtimeScope else { throw ManagedStackError.runtimeChanged }
             await store.refresh(.containers, force: true)
@@ -601,7 +616,7 @@ struct StackWorkspaceFeatureView: View {
             )
             logOperationIDs.append(stream.operationID)
             activeLogStreamIDs.insert(stream.operationID)
-            let label = container.title
+            let sourceID = container.id
             let operationID = stream.operationID
             let events = stream.events
             let task = Task { @MainActor in
@@ -610,12 +625,12 @@ struct StackWorkspaceFeatureView: View {
                         try Task.checkCancellation()
                         switch event {
                         case .standardOutput(let chunk):
-                            logBuffer.append(chunk, containerID: label)
+                            logBuffer.append(chunk, containerID: sourceID)
                         case .standardError(let chunk):
-                            logBuffer.append(chunk, containerID: label, stderr: true)
+                            logBuffer.append(chunk, containerID: sourceID, stderr: true)
                         case .completed(let result):
                             if !result.succeeded {
-                                logBuffer.append("Command exited with status \(result.exitCode).\n", containerID: label, stderr: true)
+                                logBuffer.append("Command exited with status \(result.exitCode).\n", containerID: sourceID, stderr: true)
                             }
                         }
                     }
@@ -623,10 +638,10 @@ struct StackWorkspaceFeatureView: View {
                     store.cancelOperation(operationID)
                 } catch {
                     if activeLogStreamIDs.contains(operationID) {
-                        logBuffer.append(error.localizedDescription + "\n", containerID: label, stderr: true)
+                        logBuffer.append(error.localizedDescription + "\n", containerID: sourceID, stderr: true)
                     }
                 }
-                if activeLogStreamIDs.contains(operationID) { logBuffer.finish(containerID: label) }
+                if activeLogStreamIDs.contains(operationID) { logBuffer.finish(containerID: sourceID) }
                 finishLogStream(operationID)
             }
             logTasks.append(task)
@@ -686,15 +701,15 @@ struct StackWorkspaceFeatureView: View {
 
     private func memorySummary(_ workspace: StackWorkspace) -> String {
         guard let used = workspace.memoryUsageBytes else { return "Memory —" }
-        let usedText = ByteCountFormatter.string(fromByteCount: used, countStyle: .memory)
+        let usedText = memorySizeLabel(used)
         guard let limit = workspace.memoryLimitBytes else { return "\(usedText) memory" }
-        return "\(usedText) / \(ByteCountFormatter.string(fromByteCount: limit, countStyle: .memory))"
+        return "\(usedText) / \(memorySizeLabel(limit))"
     }
 
     private func memberMetricSummary(_ metric: ContainerMetric?) -> String {
         guard let metric else { return "CPU — · RAM —" }
         let cpu = metric.cpuPercent.map { coreEquivalentSummary($0) } ?? "—"
-        let memory = metric.memoryUsageBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .memory) } ?? "—"
+        let memory = metric.memoryUsageBytes.map { memorySizeLabel($0) } ?? "—"
         return "CPU \(cpu) · RAM \(memory)"
     }
 

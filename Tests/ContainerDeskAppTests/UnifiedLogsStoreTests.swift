@@ -48,6 +48,26 @@ struct UnifiedLogsStoreTests {
         logs.stop()
     }
 
+    @MainActor @Test func deselectionClearsFailedSourcesAndRejectsStaleReconnects() async throws {
+        let client = LogStreamTestClient()
+        let logs = UnifiedLogsStore()
+        logs.configure(ids: ["web"], client: client)
+        try await waitUntil { client.requestCount == 1 }
+        client.fail(id: "web")
+        try await waitUntil { logs.errors["web"] != nil }
+        logs.configure(ids: ["web", "db"], client: client)
+        try await waitUntil { client.requestCount == 2 }
+        #expect(logs.errors["web"] != nil)
+        logs.configure(ids: ["db"], client: client)
+        logs.retry(id: "web", client: client)
+        #expect(logs.errors.isEmpty && logs.streamingIDs == ["db"])
+        client.fail(id: "db")
+        try await waitUntil { logs.errors["db"] != nil }
+        logs.stop()
+        #expect(logs.errors.isEmpty && logs.streamingIDs.isEmpty)
+        #expect(client.recordedRequests.compactMap { $0.arguments.last } == ["web", "db"])
+    }
+
     @MainActor private func waitUntil(_ predicate: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }

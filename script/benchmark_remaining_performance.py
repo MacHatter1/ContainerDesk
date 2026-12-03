@@ -12,6 +12,8 @@ from benchmark_performance import aggregate, compare
 def compile_benchmark(project, source_root, binary, cache, optimized):
     models = source_root.resolve() / "Sources/ContainerDeskCore/Models"
     names = ["ResourceSummary", "ContainerCPUUsage", "ContainerMetricsHistory", "ContainerLogBuffer", "ContainerLogProjection"]
+    if (models / "SensitiveMetadataKey.swift").exists():
+        names.append("SensitiveMetadataKey")
     flags = []
     if optimized:
         names.append("ContainerMetricSeries")

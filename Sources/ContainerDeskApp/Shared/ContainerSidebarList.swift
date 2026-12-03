@@ -16,6 +16,9 @@ struct ContainerSidebarList: NSViewRepresentable {
         outline.outlineTableColumn = column
         outline.headerView = nil
         outline.style = .sourceList
+        // The list is short and static; floating group rows only drew a stray separator under
+        // the top heading and dimmed headings in dark appearance.
+        outline.floatsGroupRows = false
         outline.backgroundColor = .clear
         outline.rowHeight = 28
         outline.intercellSpacing = NSSize(width: 0, height: 2)
@@ -51,26 +54,26 @@ struct ContainerSidebarList: NSViewRepresentable {
         private var applyingSelection = false
         private let groups: [Item] = [
             Item("Resources", children: [
-                Item(.stacks, symbol: "square.stack.3d.up.fill", tint: .controlAccentColor),
-                Item(.containers, symbol: "shippingbox", tint: .controlAccentColor),
-                Item(.images, symbol: "square.stack.3d.up", tint: .controlAccentColor),
-                Item(.volumes, symbol: "externaldrive", tint: .systemPurple),
-                Item(.networks, symbol: "point.3.connected.trianglepath.dotted", tint: .systemTeal),
-                Item(.registries, symbol: "externaldrive.badge.person.crop", tint: .controlAccentColor)
+                Item(.stacks),
+                Item(.containers),
+                Item(.images),
+                Item(.volumes),
+                Item(.networks),
+                Item(.registries)
             ]),
             Item("Development", children: [
-                Item(.builds, symbol: "hammer", tint: .systemOrange),
-                Item(.compose, symbol: "square.stack.3d.forward.dottedline", tint: .systemTeal),
-                Item(.kubernetes, symbol: "circle.hexagongrid", tint: .systemOrange),
-                Item(.machines, symbol: "desktopcomputer", tint: .systemPurple)
+                Item(.builds),
+                Item(.compose),
+                Item(.kubernetes),
+                Item(.machines)
             ]),
             Item("Runtime", children: [
-                Item(.logs, symbol: "text.alignleft", tint: .systemTeal),
-                Item(.system, symbol: "gearshape.2", tint: .secondaryLabelColor),
-                Item(.cleanup, symbol: "sparkles", tint: .systemMint),
-                Item(.activity, symbol: "clock.arrow.circlepath", tint: .secondaryLabelColor)
+                Item(.logs),
+                Item(.system),
+                Item(.cleanup),
+                Item(.activity)
             ]),
-            Item("Local AI", children: [Item(.mlxModels, symbol: "cpu", tint: .systemIndigo)])
+            Item("Local AI", children: [Item(.mlxModels)])
         ]
 
         init(selection: Binding<ContainerSection?>) { self.selection = selection }
@@ -150,11 +153,12 @@ struct ContainerSidebarList: NSViewRepresentable {
             self.children = children
         }
 
-        init(_ section: ContainerSection, symbol: String, tint: NSColor) {
+        init(_ section: ContainerSection) {
             title = section.title
             self.section = section
-            self.symbol = symbol
-            self.tint = tint
+            // One symbol per section keeps the sidebar and page headers in step.
+            self.symbol = section.symbol
+            self.tint = NSColor(section.tint)
             children = []
         }
     }
@@ -181,6 +185,8 @@ struct ContainerSidebarList: NSViewRepresentable {
                 let icon = NSImageView()
                 icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
                 icon.contentTintColor = tint
+                // The row label already names the destination; symbol names such as "hdr" are noise to VoiceOver.
+                icon.setAccessibilityElement(false)
                 icon.translatesAutoresizingMaskIntoConstraints = false
                 addSubview(icon)
                 imageView = icon

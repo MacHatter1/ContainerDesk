@@ -1,5 +1,26 @@
 import SwiftUI
 
+/// "1 network", "3 networks". Pass `plural` for irregular nouns.
+func countLabel(_ count: Int, _ singular: String, _ plural: String? = nil) -> String {
+    "\(count.formatted()) \(count == 1 ? singular : (plural ?? singular + "s"))"
+}
+
+/// Disk and download sizes. Zero prints "0 bytes" rather than Foundation's "Zero KB".
+func fileSizeLabel(_ bytes: Int64) -> String { bytes.formatted(.byteCount(style: .file, spellsOutZero: false)) }
+/// RAM uses binary units, matching configured limits ("2 GB", not "2.15 GB").
+func memorySizeLabel(_ bytes: Int64) -> String { bytes.formatted(.byteCount(style: .memory, spellsOutZero: false)) }
+
+/// The label for a "…" menu in a header. A menu's bezel follows its label's height, and the
+/// ellipsis glyph is much shorter than other symbols, so it gets a symbol-height frame to
+/// line up with the bordered buttons beside it.
+struct MoreActionsLabel: View {
+    var body: some View { Image(systemName: "ellipsis").frame(height: 16) }
+}
+
+extension View {
+    func moreActionsMenuStyle() -> some View { menuIndicator(.hidden).fixedSize() }
+}
+
 enum ContainerDeskTypography {
     static let title: Font = .title2.weight(.semibold)
     static let detailTitle: Font = .title3.weight(.semibold)
@@ -123,16 +144,15 @@ struct AccentPanel<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background {
+            // Panels carry no colour of their own: a tinted stripe per panel made every page a
+            // different rainbow without saying anything. Status colour stays on the header symbol.
             RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor))
-                .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1).fill(tint.opacity(0.7)).frame(width: 3).padding(.vertical, 12)
-                }
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(borderColor))
         }
     }
 
     private var borderColor: Color {
-        colorSchemeContrast == .increased ? Color.primary.opacity(0.48) : tint.opacity(0.22)
+        colorSchemeContrast == .increased ? Color.primary.opacity(0.48) : Color(nsColor: .separatorColor)
     }
 }
 
@@ -218,25 +238,5 @@ struct NeutralPanel<Content: View>: View {
 
     var body: some View {
         AccentPanel(title: title, content: { content })
-    }
-}
-
-struct LabeledPrimaryButton: View {
-    let title: String
-    let systemImage: String?
-    let action: () -> Void
-
-    init(title: String, systemImage: String? = nil, action: @escaping () -> Void) {
-        self.title = title
-        self.systemImage = systemImage
-        self.action = action
-    }
-
-    var body: some View {
-        Button(action: action) {
-            if let systemImage { Label(title, systemImage: systemImage) } else { Text(title) }
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.regular)
     }
 }

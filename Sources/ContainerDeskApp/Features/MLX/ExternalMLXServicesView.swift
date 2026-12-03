@@ -147,7 +147,7 @@ struct ExternalMLXServicesView: View {
                 overview(row)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
-                ContentUnavailableView("Select a running service", systemImage: "server.rack", description: Text("External services are shown separately and never receive ContainerDesk lifecycle or chat controls."))
+                ContentUnavailableView("Select a Running Service", systemImage: "server.rack", description: Text("External services are shown separately and never receive ContainerDesk lifecycle or chat controls."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }

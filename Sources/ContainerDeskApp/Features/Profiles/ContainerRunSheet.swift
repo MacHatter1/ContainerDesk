@@ -49,11 +49,22 @@ struct ContainerRunSheet: View {
                         .padding(.horizontal, 20).padding(.top, 12)
                 }
                 Form {
-                    profileSection
-                    launchSection
-                    environmentSection
-                    connectionSection
-                    resourceSection
+                    // When running, the image comes first; saving a profile is a follow-up.
+                    // When editing a profile, its name is what the sheet is about.
+                    if mode == .run {
+                        loadProfileSection
+                        launchSection
+                        environmentSection
+                        connectionSection
+                        resourceSection
+                        profileSection
+                    } else {
+                        profileSection
+                        launchSection
+                        environmentSection
+                        connectionSection
+                        resourceSection
+                    }
                 }
                 .formStyle(.grouped)
                 .disabled(busy)
@@ -93,15 +104,20 @@ struct ContainerRunSheet: View {
         }
     }
 
-    private var profileSection: some View {
-        Section("Environment profile") {
-            if mode == .run, !store.environmentProfiles.profiles.isEmpty {
+    @ViewBuilder private var loadProfileSection: some View {
+        if !store.environmentProfiles.profiles.isEmpty {
+            Section {
                 Menu("Load Saved Profile…") {
                     ForEach(store.environmentProfiles.profiles) { profile in
                         Button(profile.name) { pendingProfile = profile; confirmingLoad = true }
                     }
                 }
             }
+        }
+    }
+
+    private var profileSection: some View {
+        Section(mode == .run ? "Save as profile" : "Environment profile") {
             TextField("Profile name", text: $profileName, prompt: Text("API development"))
             if mode == .run {
                 HStack {
@@ -138,8 +154,13 @@ struct ContainerRunSheet: View {
             }
             TextField("Image reference", text: $configuration.image, prompt: Text("docker.io/library/postgres:17"))
             TextField("Container name (optional)", text: $configuration.name, prompt: Text("api-dev"))
-            TextField("Command and arguments", text: $configuration.command, prompt: Text("/bin/sh -lc 'echo ready'"))
-                .font(.system(.body, design: .monospaced))
+            LabeledContent("Command and arguments") {
+                // Only the value is code; the label keeps the form's text style.
+                TextField("Command and arguments", text: $configuration.command, prompt: Text("/bin/sh -lc 'echo ready'"))
+                    .labelsHidden()
+                    .multilineTextAlignment(.trailing)
+                    .font(.system(.body, design: .monospaced))
+            }
             Text("Runs in the background. Quoted arguments are supported; shell expansion is not performed. Commands are saved with the profile, so supply credentials through environment files or run-only variables.")
                 .font(.caption).foregroundStyle(.secondary)
         }

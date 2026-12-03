@@ -34,6 +34,19 @@ struct ReviewFixRegressionTests {
         #expect(redacted.contains("visible"))
     }
 
+    @Test func inspectOutputKeepsEmptyContainersAndPathsReadable() throws {
+        let json = #"{"capAdd":[],"dns":{},"init":"/usr/sbin/init","note":"a [\n] in a string"}"#
+        let redacted = try ResourceJSONRedactor.redact(json)
+        #expect(redacted == """
+        {
+          "capAdd" : [],
+          "dns" : {},
+          "init" : "/usr/sbin/init",
+          "note" : "a [\\n] in a string"
+        }
+        """)
+    }
+
     @Test func frameworkPythonIsRecognizedAsMLXServer() {
         #expect(MLXServerProcessIdentity.isServer(arguments: ["/Library/Frameworks/Python.framework/Versions/3.13/Python", "-u", "-m", "mlx_lm.server", "--port", "8080"]))
         #expect(!MLXServerProcessIdentity.isServer(arguments: ["/usr/bin/Python", "-m", "unrelated.server"]))

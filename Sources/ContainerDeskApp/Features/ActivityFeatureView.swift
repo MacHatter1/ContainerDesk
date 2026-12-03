@@ -4,19 +4,20 @@ import ContainerDeskCore
 struct ActivityFeatureView: View {
     let store: AppStore
     @State private var query = ""
+    @State private var sortOrder = [KeyPathComparator(\OperationRecord.startedAt, order: .reverse)]
     @State private var selectedID: UUID?
     @State private var retrying = false
     @State private var retryError: String?
 
     private var records: [OperationRecord] {
         let filtered = store.operations.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.commandPreview.localizedCaseInsensitiveContains(query) || ($0.error?.localizedCaseInsensitiveContains(query) ?? false) }
-        return filtered.sorted { $0.startedAt > $1.startedAt }
+        return filtered.sorted(using: sortOrder)
     }
     private var selected: OperationRecord? { store.operations.first { $0.id == selectedID } }
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceHeader(title: "Activity", subtitle: "Recent CLI operations", symbol: "clock.arrow.circlepath", tint: .purple) {
+            WorkspaceHeader(title: "Activity", subtitle: "Recent CLI operations", symbol: ContainerSection.activity.symbol, tint: ContainerSection.activity.tint) {
                 TextField("Search activity", text: $query)
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 120, idealWidth: 200, maxWidth: 260)
@@ -26,8 +27,23 @@ struct ActivityFeatureView: View {
                     countLabel(compact: true)
                 }
             }
+            if records.isEmpty {
+                Group {
+                    if query.isEmpty {
+                        ContentUnavailableView {
+                            Label("No Activity Yet", systemImage: ContainerSection.activity.symbol)
+                        } description: {
+                            Text("Commands ContainerDesk runs for you appear here with their outcome, so you can review or retry them.")
+                        }
+                    } else {
+                        ContentUnavailableView.search(text: query)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .controlBackgroundColor))
+            } else {
             VSplitView {
-                Table(records, selection: $selectedID, sortOrder: .constant([KeyPathComparator(\OperationRecord.startedAt, order: .reverse)])) {
+                Table(records, selection: $selectedID, sortOrder: $sortOrder) {
                     TableColumn("Operation", value: \.title) { operation in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(operation.title).font(.body.weight(.medium))
@@ -83,13 +99,14 @@ struct ActivityFeatureView: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     } else {
-                        FeatureEmptyState(title: "Select an operation", message: "Operation details and retry controls appear here.", symbol: "clock.arrow.circlepath")
+                        FeatureEmptyState(title: "Select an Operation", message: "Operation details and retry controls appear here.", symbol: "clock.arrow.circlepath")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: 150, idealHeight: 240, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack {
                     Label("Previews and outcome metadata only", systemImage: "lock.shield")

@@ -33,7 +33,7 @@ struct SystemFeatureView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            WorkspaceHeader(title: "System", subtitle: "Service, kernel, DNS and storage", symbol: "gearshape.2.fill", tint: .blue) {
+            WorkspaceHeader(title: "System", subtitle: "Service, kernel, DNS and storage", symbol: ContainerSection.system.symbol, tint: ContainerSection.system.tint) {
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await refreshCurrentScreen() } }
                     .disabled(busy)
                     .help("Refresh runtime and system information")
@@ -43,7 +43,8 @@ struct SystemFeatureView: View {
                     Button("Add DNS Domain…", systemImage: "plus") { domain = ""; localhost = ""; showDNSCreate = true }
                     Button("Remove DNS Domain…", systemImage: "minus.circle") { showDNSDelete = true }
                     Button("Install Recommended Kernel…", systemImage: "arrow.down.circle") { installRecommended = true; showKernelSheet = true }
-                } label: { Image(systemName: "ellipsis.circle") }
+                } label: { MoreActionsLabel() }
+                .moreActionsMenuStyle()
                 .help("System actions")
                 .accessibilityLabel("System actions")
             }
@@ -52,6 +53,7 @@ struct SystemFeatureView: View {
                 quickActions
             }
             .padding(.horizontal, 16)
+            .padding(.top, 12)
             systemTabs
             selectedPanel
             footer
@@ -143,11 +145,7 @@ struct SystemFeatureView: View {
         .font(.body)
     }
 
-    private static func byteCount(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
-    }
+    private static func byteCount(_ bytes: Int64) -> String { fileSizeLabel(bytes) }
 
     private func refreshCurrentScreen() async {
         let tab = selectedSystemTab
@@ -172,12 +170,12 @@ struct SystemFeatureView: View {
             if panel.isLoading && diskUsage == nil {
                 ProgressView("Reading disk usage…").frame(maxWidth: .infinity, minHeight: 180, alignment: .center)
             } else if let error = displayError {
-                ContentUnavailableView("Disk usage unavailable", systemImage: "externaldrive.badge.exclamationmark", description: Text(error))
+                ContentUnavailableView("Disk Usage Unavailable", systemImage: "externaldrive.badge.exclamationmark", description: Text(error))
                     .frame(maxWidth: .infinity, minHeight: 180)
             } else if let diskUsage {
                 diskUsageRows(diskUsage)
             } else {
-                ContentUnavailableView("No disk usage data", systemImage: "externaldrive", description: Text("Refresh to query the runtime."))
+                ContentUnavailableView("No Disk Usage Data", systemImage: "externaldrive", description: Text("Refresh to query the runtime."))
                     .frame(maxWidth: .infinity, minHeight: 180)
             }
         }
@@ -188,9 +186,9 @@ struct SystemFeatureView: View {
 
     private func diskUsageRows(_ usage: SystemDiskUsage) -> some View {
         let rows = [
-            SystemDiskUsageRow(title: "Images", usage: usage.images, symbol: "shippingbox", color: .blue),
-            SystemDiskUsageRow(title: "Containers", usage: usage.containers, symbol: "shippingbox.fill", color: .green),
-            SystemDiskUsageRow(title: "Volumes", usage: usage.volumes, symbol: "externaldrive", color: .purple),
+            SystemDiskUsageRow(title: "Images", usage: usage.images, symbol: ContainerSection.images.symbol, color: ContainerSection.images.tint),
+            SystemDiskUsageRow(title: "Containers", usage: usage.containers, symbol: ContainerSection.containers.symbol, color: ContainerSection.containers.tint),
+            SystemDiskUsageRow(title: "Volumes", usage: usage.volumes, symbol: ContainerSection.volumes.symbol, color: ContainerSection.volumes.tint),
         ]
         let totalBytes = usage.total ?? rows.compactMap(\.sizeInBytes).reduce(Int64(0), +)
         return AccentPanel(title: "Disk usage", symbol: "externaldrive.fill", tint: .blue) {
@@ -211,7 +209,7 @@ struct SystemFeatureView: View {
                         Label(row.title, systemImage: row.symbol).frame(maxWidth: .infinity, alignment: .leading)
                         Text(row.count.map { $0.formatted() } ?? "—").frame(width: 100, alignment: .leading).monospacedDigit()
                         Text(row.sizeInBytes.map(Self.byteCount) ?? "—").frame(width: 130, alignment: .trailing).monospacedDigit()
-                        Text(row.reclaimable.map(Self.byteCount) ?? "—").frame(width: 130, alignment: .trailing).monospacedDigit().foregroundStyle(.secondary)
+                        Text(row.reclaimable.map { $0 == 0 ? "None" : Self.byteCount($0) } ?? "—").frame(width: 130, alignment: .trailing).monospacedDigit().foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -231,14 +229,25 @@ struct SystemFeatureView: View {
 
     private var quickActions: some View {
         AccentPanel(title: "Administration", symbol: "slider.horizontal.3", tint: .purple) {
-            VStack(spacing: 8) {
-                Button("Add DNS Domain…", systemImage: "plus") { domain = ""; localhost = ""; showDNSCreate = true }
-                Button("Remove DNS Domain…", systemImage: "minus.circle") { showDNSDelete = true }
-                Button("Install Recommended Kernel…", systemImage: "arrow.down.circle") { installRecommended = true; showKernelSheet = true }
+            VStack(alignment: .leading, spacing: 8) {
+                // Equal-width, leading-aligned buttons read as one group instead of a ragged stack.
+                Group {
+                    Button { domain = ""; localhost = ""; showDNSCreate = true } label: {
+                        Label("Add DNS Domain…", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Button { showDNSDelete = true } label: {
+                        Label("Remove DNS Domain…", systemImage: "minus").frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Button { installRecommended = true; showKernelSheet = true } label: {
+                        Label("Install Recommended Kernel…", systemImage: "arrow.down.circle").frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     .disabled(busy)
-                Divider().padding(.vertical, 3)
+                }
+                .controlSize(.large)
                 Text("DNS changes require administrator approval.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
             }
         }
         .frame(minWidth: 240, idealWidth: 290, maxWidth: 340, alignment: .topLeading)

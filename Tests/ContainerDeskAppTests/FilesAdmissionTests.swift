@@ -35,6 +35,32 @@ struct FilesAdmissionTests {
         #expect(button("Refresh details", in: fixture.host) == nil)
     }
 
+    @MainActor @Test func overviewRefreshReadsInventoryAndStatsOmitsTheInactiveControl() async throws {
+        _ = NativeTestApplication.shared
+        let client = FilesAdmissionClient(output: "[]")
+        let fixture = try FilesAdmissionFixture(client: client)
+        defer { fixture.tearDown() }
+        fixture.selection.tab = .overview
+        try await waitUntil(fixture.host) { button("Refresh details", in: fixture.host) != nil }
+        let refresh = try #require(button("Refresh details", in: fixture.host))
+        #expect(press(refresh))
+        try await waitUntil(fixture.host) { fixture.store.snapshots[.containers]?.state == .loaded }
+        #expect(await client.requests.contains(["list", "--all", "--format", "json"]))
+        fixture.selection.tab = .stats
+        try await waitUntil(fixture.host) { button("Refresh details", in: fixture.host) == nil }
+    }
+
+    @MainActor @Test func logsSnapshotAndFollowPublishOnlyMaskedText() async throws {
+        _ = NativeTestApplication.shared
+        let client = FilesAdmissionClient(output: "TOKEN=snapshot-fixture\nready")
+        let fixture = try FilesAdmissionFixture(client: client)
+        defer { fixture.tearDown() }
+        fixture.selection.tab = .logs
+        try await waitUntil(fixture.host) { fixture.selection.output == "TOKEN=••••\nready" }
+        fixture.detailState.followLogs = true
+        try await waitUntil(fixture.host) { fixture.selection.output == "healthy\nAPI_TOKEN=••••\n" }
+    }
+
     @MainActor @Test func explicitListingUsesTrackedAdmissionAndDisplaysItsOutput() async throws {
         _ = NativeTestApplication.shared
         let output = "drwxr-xr-x  root listing fixture"
@@ -64,6 +90,36 @@ struct FilesAdmissionTests {
         #expect(fixture.store.operations.count == 1)
         #expect(fixture.store.operations.first?.title == "List Container Files")
         #expect(fixture.store.operations.first?.state == .succeeded)
+    }
+
+    @MainActor @Test func emptyDockerOnlyInventoryOffersRunOnTheReviewedEngine() async throws {
+        _ = NativeTestApplication.shared
+        let docker = DockerFixture()
+        await docker.setListResponse(.empty)
+        let suite = "DockerEmptyState.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("/missing/apple-container", forKey: "containerDesk.cliPath")
+        let app = AppStore(defaults: defaults, dockerClient: docker)
+        await app.refreshContainerList()
+        let inventory = try #require(app.dockerContainers.inventory)
+        #expect(inventory.containers.isEmpty)
+        let state = ResourceFeatureState()
+        let host = NSHostingView(rootView: ResourceFeatureView(section: .containers, store: app, sceneID: suite,
+            activation: ResourceFeatureActivation(isActive: false), state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1_100, height: 720), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        try await waitUntil(host) { button("Run Docker Container…", in: host) != nil }
+        let run = try #require(button("Run Docker Container…", in: host))
+        #expect(press(run))
+        guard case .run(let target) = state.dockerSheet else {
+            Issue.record("Expected the empty state's Run button to open the Docker run sheet.")
+            return
+        }
+        #expect(target == inventory.connection && !state.showingCreate)
+        #expect(await docker.workloadCalls.isEmpty)
     }
 
     @MainActor private func waitUntil(_ host: NSView, condition: () async -> Bool) async throws {
@@ -126,6 +182,7 @@ private final class FilesAdmissionFixture {
     init(client: any ContainerClient) throws {
         defaultsSuite = "FilesAdmission.\(UUID())"
         defaults = try #require(UserDefaults(suiteName: defaultsSuite))
+        defaults.set("/fixture/container", forKey: "containerDesk.cliPath")
         store = AppStore(client: client, defaults: defaults)
         let activation = ResourceFeatureActivation(isActive: true)
         host = NSHostingView(rootView: FilesAdmissionRoot(
@@ -150,6 +207,7 @@ private final class FilesAdmissionFixture {
 @MainActor @Observable
 private final class FilesAdmissionTabSelection {
     var tab: ResourceDetailTab = .files
+    var output = ""
 }
 
 @MainActor
@@ -165,7 +223,7 @@ private struct FilesAdmissionRoot: View {
             resource: resource,
             section: .containers,
             tab: $selection.tab,
-            transientText: .constant(""),
+            transientText: $selection.output,
             store: store,
             limitsOperationInProgress: false,
             activation: activation,
@@ -192,6 +250,11 @@ private actor FilesAdmissionClient: ContainerClient {
     }
 
     nonisolated func stream(_ request: CommandRequest) -> AsyncThrowingStream<CommandEvent, Error> {
-        AsyncThrowingStream { $0.finish() }
+        AsyncThrowingStream {
+            $0.yield(.standardOutput("healthy\nAPI_TO"))
+            $0.yield(.standardOutput("KEN=follow-fixture"))
+            $0.yield(.completed(.init(standardOutput: "", standardError: "", exitCode: 0, terminationReason: .exit, duration: .zero)))
+            $0.finish()
+        }
     }
 }

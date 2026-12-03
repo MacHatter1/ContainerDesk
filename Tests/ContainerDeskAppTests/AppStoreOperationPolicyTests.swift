@@ -15,6 +15,28 @@ struct AppStoreOperationPolicyTests {
         if case .failed(let message)? = store.snapshots[.containers]?.state { #expect(message == "Command timed out.") }
         else { Issue.record("Timed-out inventory was accepted") }
     }
+    @MainActor @Test func changingCLIInvalidatesFailedAndInFlightRetriesEvenAfterSwitchingBack() async throws {
+        let suite = "ActivityRetry.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("/missing/reviewed-cli", forKey: "containerDesk.cliPath")
+        let store = AppStore(client: TimedOutPolicyClient(), defaults: defaults)
+        let request = CommandRequest(arguments: ["logs", "web"])
+        _ = try? await store.execute(request, title: "Failed read")
+        let failed = try #require(store.operations.first)
+        #expect(failed.state == .failed && failed.canRetry)
+        let stream = store.streamWithID(request, title: "Queued read")
+        store.cliPath = "/missing/other-cli"
+        store.cliPath = "/missing/reviewed-cli"
+        for try await _ in stream.events {}
+        for id in [failed.id, stream.operationID] {
+            let record = try #require(store.operations.first { $0.id == id })
+            #expect(record.state == .failed && !record.canRetry)
+            await #expect(throws: DNSAdminError.self) { try await store.retryOperation(id) }
+        }
+        #expect(store.operations.count == 2)
+    }
+
     @Test func onlyAllowlistedReadCommandsCanBeRetried() {
         for arguments in [["delete", "container-1"], ["prune"], ["image", "delete", "image:tag"], ["volume", "prune"], ["stop", "container-1"], ["copy", "a", "b"], ["exec", "container-1", "rm", "-rf", "/"]] {
             #expect(!CommandRequest(arguments: arguments).isSafeToRetry)

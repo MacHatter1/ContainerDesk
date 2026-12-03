@@ -134,6 +134,14 @@ final class DockerContainersStore {
     private let tlsVerify: Bool
     private var generation = 0
     private var lastAttempt: Date?
+    /// Latest `docker stats` sample by full container ID, for running containers in the inventory.
+    private(set) var stats: [String: DockerContainerStats] = [:]
+    /// CPUs the current engine can schedule on; the CPU gauge's 100%.
+    private(set) var engineCPUCount: Int?
+    private var engineCPUConnection: DockerEngineConnection?
+    private var statsTask: Task<Void, Never>?
+    private var statsWindows: Set<String> = []
+    private var statsShutDown = false
 
     init(client: any ContainerClient, environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.client = client
@@ -165,6 +173,73 @@ final class DockerContainersStore {
             loadError = error.localizedDescription
         }
         lastAttempt = .now
+    }
+
+    /// Polls CPU and memory while any window shows a Containers page. Each sample is read-only
+    /// and stays out of Activity, like the inventory reads.
+    func setStatsPolling(_ active: Bool, forWindow windowID: String) {
+        if active { statsWindows.insert(windowID) } else { statsWindows.remove(windowID) }
+        if statsWindows.isEmpty || statsShutDown {
+            statsTask?.cancel()
+            statsTask = nil
+            return
+        }
+        guard statsTask == nil else { return }
+        statsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let started = ContinuousClock.now
+                guard let self else { return }
+                await self.refreshStats()
+                // `docker stats --no-stream` already spends about a second sampling.
+                let remaining = ContinuousClock.now.duration(to: started.advanced(by: .seconds(3)))
+                if remaining > .zero { try? await Task.sleep(for: remaining) }
+            }
+        }
+    }
+
+    var isPollingStats: Bool { statsTask != nil }
+
+    /// Ends polling for good and waits for any sample in flight.
+    func shutdownStats() async {
+        statsShutDown = true
+        let task = statsTask
+        statsTask = nil
+        task?.cancel()
+        await task?.value
+    }
+
+    private func refreshStats() async {
+        guard let inventory else {
+            if !stats.isEmpty { stats = [:] }
+            return
+        }
+        let running = inventory.containers.filter { $0.state == "running" }.map(\.id)
+        guard !running.isEmpty else {
+            if !stats.isEmpty { stats = [:] }
+            return
+        }
+        let connection = inventory.connection
+        if engineCPUConnection != connection {
+            engineCPUConnection = connection
+            engineCPUCount = nil
+            if let result = try? await client.run(connection.endpoint.engineCPUCountRequest), result.succeeded,
+               let count = Int(result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)), count > 0 {
+                engineCPUCount = count
+            } else {
+                engineCPUConnection = nil
+            }
+        }
+        guard !Task.isCancelled else { return }
+        let result = try? await client.run(connection.endpoint.statsRequest(ids: running))
+        guard !Task.isCancelled, self.inventory?.connection == connection else { return }
+        guard let result, result.succeeded, !result.outputTruncated else {
+            // A failed sample (engine busy, container just stopped) clears rather than shows stale numbers.
+            if !stats.isEmpty { stats = [:] }
+            return
+        }
+        let runningIDs = Set(running)
+        let next = DockerContainerStats.decodeList(result.standardOutput).filter { runningIDs.contains($0.key) }
+        if next != stats { stats = next }
     }
 
     func perform(_ action: DockerContainerAction, on container: DockerContainer,

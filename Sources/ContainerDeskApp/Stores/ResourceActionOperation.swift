@@ -38,7 +38,7 @@ final class ResourceActionOperation {
             case .start: "Starting \(targetLabel)…"
             case .stop: "Stopping \(targetLabel)…"
             case .restart: "Restarting \(targetLabel)…"
-            case .stopAll: "Stopping \(resources.count) containers…"
+            case .stopAll: "Stopping \(countLabel(resources.count, "container"))…"
             case .delete: "Deleting \(targetLabel)…"
             case .load: "Loading \(archiveURL?.lastPathComponent ?? "image archive")…"
             case .save: "Saving \(targetLabel)…"
@@ -54,7 +54,7 @@ final class ResourceActionOperation {
             switch kind {
             case .stop: "Stop \(targetLabel)? Running work will be interrupted. Its data remains available."
             case .restart: "Stop and then start \(targetLabel)? Running work in this container will be interrupted."
-            case .stopAll: "Stop these \(resources.count) containers: \(resources.map(Self.label).joined(separator: ", "))? Running work will be interrupted. Their data remains available."
+            case .stopAll: "Stop \(resources.count == 1 ? "this container" : "these \(resources.count) containers"): \(resources.map(Self.label).joined(separator: ", "))? Running work will be interrupted. Their data remains available."
             case .delete:
                 switch section {
                 case .containers: "Delete \(targetLabel)? Its writable layer will be permanently deleted."
@@ -196,7 +196,7 @@ final class ResourceActionOperation {
         }
         let subject: String
         switch review.kind {
-        case .stopAll: subject = "\(review.resources.count) containers"
+        case .stopAll: subject = countLabel(review.resources.count, "container")
         case .load: subject = "“\(review.archiveURL?.lastPathComponent ?? "image archive")”"
         default: subject = review.targetLabel
         }

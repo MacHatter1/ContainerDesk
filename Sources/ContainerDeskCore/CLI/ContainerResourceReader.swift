@@ -450,12 +450,16 @@ public enum ResourceJSONRedactor {
         }
         let safe = redactObject(object)
         guard JSONSerialization.isValidJSONObject(safe),
-              let encoded = try? JSONSerialization.data(withJSONObject: safe, options: [.prettyPrinted, .sortedKeys]),
+              let encoded = try? JSONSerialization.data(withJSONObject: safe, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let text = String(data: encoded, encoding: .utf8) else {
             return "(Inspect output hidden because it could not be safely redacted.)"
         }
-        return text
+        // Foundation prints an empty array or object across blank lines. JSON strings cannot
+        // contain a raw newline, so this only ever matches formatting whitespace.
+        return emptyContainer.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1$2")
     }
+
+    private static let emptyContainer = try! NSRegularExpression(pattern: #"([\[{])[ \t]*\n\s*([\]}])"#)
 
     private static func redactObject(_ object: Any) -> Any {
         if let dictionary = object as? [String: Any] {

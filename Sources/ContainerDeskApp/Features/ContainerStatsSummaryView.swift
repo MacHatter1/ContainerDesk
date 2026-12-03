@@ -14,7 +14,7 @@ struct ContainerStatsSummaryView: View {
         let cpuDetail = allocatedCPUs.map { "\($0) CPUs allocated" } ?? "CPU limit unavailable"
         let rawCPU = metric?.cpuPercent.map { String(format: "%.1f%% of one core", $0) } ?? "Waiting for CPU sample"
         let memoryLimit = resource.details.memoryLimitBytes ?? resource.details.memoryBytes
-        let memoryDetail = memoryLimit.map { "Memory limit \(ByteCountFormatter.string(fromByteCount: $0, countStyle: .memory))" } ?? "Memory limit unavailable"
+        let memoryDetail = memoryLimit.map { "Memory limit \(memorySizeLabel($0))" } ?? "Memory limit unavailable"
         let source: String
         switch store.containerMetricsBackend {
         case .some(.nativeAPI): source = "Native API · every second"

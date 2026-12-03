@@ -58,6 +58,36 @@ struct ContainerLogBufferTests {
         #expect(!tiny.entries.contains { $0.message.contains("�") })
     }
 
+    @Test func redactsBeforePublishingAcrossReadsPipesAndExport() {
+        var buffer = ContainerLogBuffer()
+        buffer.append("ready\nAPI_\u{1B}[31mTO", containerID: "web")
+        #expect(buffer.takeText() == "ready\n")
+        buffer.append(#"{"password":"fixture,one"#, containerID: "web", stderr: true)
+        buffer.append("safe\n", containerID: "db")
+        buffer.append("KEN=fixture;two\nnext\n", containerID: "web")
+        buffer.finishAll()
+        #expect(buffer.entries.map(\.message) == ["safe", "API_TOKEN=••••", "next", #"{"password":••••"#])
+        #expect(!ContainerLogBuffer.export(buffer.entries).contains("fixture"))
+        #expect(ContainerLogBuffer.sanitizedText("\"password\":\n\n  \"fixture\"\nhealthy\r\n") == "\"password\":••••\n\n••••\nhealthy\n")
+        #expect(!ContainerLogBuffer.sanitizedText(#"{"logged TOKEN=fixture":"ok"}"#).contains("fixture"))
+        #expect(ContainerLogBuffer.sanitizedText("Authorization: Bearer fixture\r\nhealthy") == "Authorization:••••\nhealthy")
+    }
+
+    @Test func truncatedOrEvictedCredentialPrefixesNeverPublishTheirContinuation() {
+        var buffer = ContainerLogBuffer(maxEntries: 2, maxBytes: 32)
+        buffer.append(String(repeating: "x", count: 27) + " API_TOKEN=fixture\nready\n", containerID: "web")
+        #expect(!buffer.entries.contains { $0.message.contains("fixture") })
+        #expect(buffer.entries.last?.message == "ready")
+        for id in ["one", "two", "three"] { buffer.append("API_TOKEN=", containerID: id) }
+        for id in ["one", "two", "three"] {
+            buffer.append("fixture\nok\n", containerID: id)
+            #expect(!buffer.takeText().contains("fixture"))
+        }
+        buffer.finishAll()
+        buffer.append("first line\n", containerID: "new")
+        #expect(buffer.takeText() == "first line\n")
+    }
+
     @Test func fragmentedLinesKeepTheirSourceAndPipe() {
         var buffer = ContainerLogBuffer()
         let date = Date(timeIntervalSince1970: 1_000)

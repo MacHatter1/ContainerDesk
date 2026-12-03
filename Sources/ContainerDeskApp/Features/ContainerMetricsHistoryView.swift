@@ -106,7 +106,7 @@ private struct ContainerHistoryHoverReadout: View {
                     Text(date, format: .dateTime.month().day().hour().minute().second()).fontWeight(.medium)
                     if let sample {
                         let cpu = (normalizedCPU ? sample.cpuOfLimit : sample.metric.cpuPercent).map { String(format: "%.1f%%", $0) } ?? "—"
-                        let memory = sample.metric.memoryUsageBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .memory) } ?? "—"
+                        let memory = sample.metric.memoryUsageBytes.map { memorySizeLabel($0) } ?? "—"
                         Text("CPU \(cpu) \(normalizedCPU ? "of limit" : "of one core") · RAM \(memory)")
                     } else {
                         Text("No sample at this time").foregroundStyle(.secondary)

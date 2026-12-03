@@ -27,14 +27,14 @@ struct ComposeFeatureView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            WorkspaceHeader(title: "Compose Projects", subtitle: "Bundled plugin · up and down only · project files and names are remembered on this Mac", symbol: "square.stack.3d.up.fill", tint: .indigo) {
+            WorkspaceHeader(title: "Compose Projects", subtitle: "Bundled plugin · up and down only · project files and names are remembered on this Mac", symbol: ContainerSection.compose.symbol, tint: ContainerSection.compose.tint) {
                 Button("Add File…", systemImage: "plus") { showingImporter = true }
             }
 
             PluginLibraryRecoveryNotice(library: store.pluginLibrary, kind: .compose)
             if projects.isEmpty {
                 VStack(spacing: 12) {
-                    FeatureEmptyState(title: "No Compose files", message: "Choose a compose.yaml file to save its path and project name for future up/down actions.", symbol: "square.stack.3d.up")
+                    FeatureEmptyState(title: "No Compose Files", message: "Choose a compose.yaml file to save its path and project name for future up/down actions.", symbol: ContainerSection.compose.symbol)
                     Button("Choose Compose File…", systemImage: "plus") { showingImporter = true }.buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -144,7 +144,7 @@ struct ComposeFeatureView: View {
                 Spacer()
                 }
             } else {
-                FeatureEmptyState(title: "Select a project", message: "Choose a saved Compose file to plan or run its lifecycle actions.", symbol: "square.stack.3d.up")
+                FeatureEmptyState(title: "Select a Project", message: "Choose a saved Compose file to plan or run its lifecycle actions.", symbol: ContainerSection.compose.symbol)
             }
         }
         .padding(18)
@@ -163,7 +163,7 @@ struct ComposeFeatureView: View {
     }
 
     private var footer: some View {
-        HStack { Label(busy ? "Running Compose…" : "Plugin output is temporary", systemImage: busy ? "hourglass" : "clock.arrow.circlepath"); Spacer(); if busy { Button("Cancel", role: .destructive) { cancelOperation() } }; Button("Forget Selected", role: .destructive) { if let selectedProject { forget(selectedProject) } }.disabled(selectedProject == nil || busy) }
+        HStack { Label(busy ? "Running Compose…" : "Plugin output is temporary", systemImage: busy ? "hourglass" : "clock.arrow.circlepath"); Spacer(); if busy { Button("Cancel", role: .destructive) { cancelOperation() } }; if selectedProject != nil { Button("Forget Selected", role: .destructive) { if let selectedProject { forget(selectedProject) } }.disabled(busy) } }
             .font(.caption).foregroundStyle(.secondary).padding(10).background(.bar)
     }
 

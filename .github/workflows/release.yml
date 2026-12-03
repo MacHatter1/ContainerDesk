@@ -52,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           swift test --configuration release --no-parallel --force-resolved-versions --xunit-output test-results.xml 2>&1 | tee test-results.log
-          test -s test-results-swift-testing.xml || { echo "Swift Testing report is missing or empty." >&2; exit 1; }
+          python3 -B script/require_test_results.py test-results-swift-testing.xml
 
       - name: Upload test results
         if: ${{ !cancelled() }}
