@@ -442,8 +442,6 @@ public struct NativeAPIGateDecision: Sendable, Equatable {
 }
 
 public enum ResourceJSONRedactor {
-    private static let assignment = try! NSRegularExpression(pattern: #"(?i)((?:[A-Z0-9_.-]*(?:password|passwd|token|secret|authorization|api[_-]?key|access[_-]?key|private[_-]?key)[A-Z0-9_.-]*)\s*=\s*)[^,;\r\n}]+"#)
-
     public static func redact(_ source: String) throws -> String {
         guard let data = source.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
             return "(Inspect output hidden because it could not be safely redacted.)"
@@ -499,8 +497,7 @@ public enum ResourceJSONRedactor {
     }
 
     private static func redactAssignments(_ source: String) -> String {
-        let range = NSRange(source.startIndex..<source.endIndex, in: source)
-        return assignment.stringByReplacingMatches(in: source, range: range, withTemplate: "$1••••")
+        SensitiveMetadataKey.redactingCredentialAssignments(in: source)
     }
 }
 
