@@ -511,7 +511,7 @@ public actor ContainerLimitsService {
               backup.configuration.runtimeHandler == "container-runtime-linux", !backup.configuration.readOnly,
               backup.options?.autoRemove != true, backup.kernel.platform.os == .linux,
               backup.kernel.path.path == files.kernel.path, backup.initialFilesystem.source == files.initfs.path,
-              backup.appRoot.isFileURL, !hasSymbolicLinkComponent(backup.appRoot),
+              backup.appRoot.isFileURL, !ContainerPathSafety.hasSymbolicLinkComponent(backup.appRoot),
               try await runtime.verifiedAppRoot().path == backup.appRoot.path else {
             throw LimitsRecoveryError.unavailableRestore
         }
@@ -523,7 +523,7 @@ public actor ContainerLimitsService {
         let rootSource: URL
         if backup.originalStatus == .neverStarted {
             rootSource = URL(fileURLWithPath: rootfs.source)
-            guard backup.options?.rootFsOverride == nil, !isWithin(rootSource, root: backup.bundle) else {
+            guard backup.options?.rootFsOverride == nil, !ContainerPathSafety.isWithin(rootSource, root: backup.bundle) else {
                 throw LimitsRecoveryError.unavailableRestore
             }
             try validateFilesystem(rootfs, root: backup.appRoot, mustBeWritable: false)
@@ -546,7 +546,7 @@ public actor ContainerLimitsService {
         var info = stat()
         guard try await runtime.inspect(id: backup.containerID) == nil,
               try await runtime.verifiedAppRoot().path == backup.appRoot.path,
-              !hasSymbolicLinkComponent(backup.bundle.deletingLastPathComponent()),
+              !ContainerPathSafety.hasSymbolicLinkComponent(backup.bundle.deletingLastPathComponent()),
               lstat(backup.bundle.path, &info) != 0, errno == ENOENT else {
             throw LimitsRecoveryError.unavailableRestore
         }
@@ -561,7 +561,7 @@ public actor ContainerLimitsService {
         try await runtime.create(configuration: original, options: options ?? .default, kernel: backup.kernel, initImage: backup.initImage)
         guard let created = try await runtime.inspect(id: backup.containerID),
               created.snapshot.status == .stopped, digest(created.snapshot.configuration) == digest(original),
-              created.bundlePath.path == backup.bundle.path, !hasSymbolicLinkComponent(created.bundlePath),
+              created.bundlePath.path == backup.bundle.path, !ContainerPathSafety.hasSymbolicLinkComponent(created.bundlePath),
               !cold || (isNeverStarted(created) && digest(created.rootFilesystem) == digest(backup.rootFilesystem)) else {
             throw LimitsRecoveryError.restoreFailed
         }
@@ -641,7 +641,7 @@ public actor ContainerLimitsService {
                   rootFSPath == URL(fileURLWithPath: imageRootfs.source).standardizedFileURL else {
                 throw ContainerLimitsIssue.unsupportedContainer
             }
-            guard !isWithin(rootFSPath, root: state.bundlePath),
+            guard !ContainerPathSafety.isWithin(rootFSPath, root: state.bundlePath),
                   (try? rootFSPath.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
                 throw ContainerLimitsIssue.unsupportedContainer
             }
@@ -697,8 +697,8 @@ public actor ContainerLimitsService {
               let imageRootfs,
               case .block(let format, _, _) = imageRootfs.type,
               format == "ext4", imageRootfs.destination == "/",
-              !hasSymbolicLinkComponent(rootfsMetadata),
-              !hasSymbolicLinkComponent(writableRootfs),
+              !ContainerPathSafety.hasSymbolicLinkComponent(rootfsMetadata),
+              !ContainerPathSafety.hasSymbolicLinkComponent(writableRootfs),
               !fm.fileExists(atPath: rootfsMetadata.path),
               !fm.fileExists(atPath: writableRootfs.path) else { return false }
         return true
@@ -711,9 +711,9 @@ public actor ContainerLimitsService {
             throw ContainerLimitsIssue.unsupportedContainer
         }
         let source = URL(fileURLWithPath: filesystem.source)
-        let isRecovery = recoveryRoot.map { isWithin(source, root: $0) } ?? false
+        let isRecovery = recoveryRoot.map { ContainerPathSafety.isWithin(source, root: $0) } ?? false
         try validateFile(source, root: root, allowExternal: isRecovery)
-        if recoveryRoot != nil, !isWithin(source, root: root), !isRecovery {
+        if recoveryRoot != nil, !ContainerPathSafety.isWithin(source, root: root), !isRecovery {
             throw ContainerLimitsIssue.unsupportedContainer
         }
     }
@@ -723,8 +723,8 @@ public actor ContainerLimitsService {
         // Foundation standardization can rewrite /private/tmp to the /tmp symlink.
         // Inspect the supplied components before any alias rewriting.
         let path = url
-        guard allowExternal || isWithin(path, root: root) else { throw ContainerLimitsIssue.unsupportedContainer }
-        guard !hasSymbolicLinkComponent(path),
+        guard allowExternal || ContainerPathSafety.isWithin(path, root: root) else { throw ContainerLimitsIssue.unsupportedContainer }
+        guard !ContainerPathSafety.hasSymbolicLinkComponent(path),
               let values = try? path.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey]),
               values.isRegularFile == true || values.isDirectory == true else {
             throw ContainerLimitsIssue.unsupportedContainer
@@ -733,30 +733,12 @@ public actor ContainerLimitsService {
 
     private static func validateManagedOrRecoveryFile(_ url: URL, appRoot: URL, recoveryRoot: URL) throws {
         let standardized = url
-        guard isWithin(standardized, root: appRoot) || isWithin(standardized, root: recoveryRoot),
-              !hasSymbolicLinkComponent(standardized),
+        guard ContainerPathSafety.isWithin(standardized, root: appRoot) || ContainerPathSafety.isWithin(standardized, root: recoveryRoot),
+              !ContainerPathSafety.hasSymbolicLinkComponent(standardized),
               let values = try? standardized.resourceValues(forKeys: [.isRegularFileKey]),
               values.isRegularFile == true else {
             throw ContainerLimitsIssue.unsupportedContainer
         }
-    }
-
-    private static func isSymbolicLink(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
-    }
-
-    private static func hasSymbolicLinkComponent(_ url: URL) -> Bool {
-        var cursor = url
-        while cursor.path != "/" {
-            if isSymbolicLink(cursor) { return true }
-            cursor.deleteLastPathComponent()
-        }
-        return false
-    }
-
-    private static func isWithin(_ url: URL, root: URL) -> Bool {
-        let rootPath = root.standardizedFileURL.path.hasSuffix("/") ? root.standardizedFileURL.path : root.standardizedFileURL.path + "/"
-        return url.standardizedFileURL.path == root.standardizedFileURL.path || url.standardizedFileURL.path.hasPrefix(rootPath)
     }
 
     private static func digest<T: Encodable>(_ value: T?) -> String {
@@ -769,13 +751,13 @@ public actor ContainerLimitsService {
 
     private static func createRecoverySession(root: URL, containerID: String) throws -> URL {
         let fm = FileManager.default
-        guard root.isFileURL, !hasSymbolicLinkComponent(root) else { throw ContainerLimitsIssue.backupFailed }
+        guard root.isFileURL, !ContainerPathSafety.hasSymbolicLinkComponent(root) else { throw ContainerLimitsIssue.backupFailed }
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard !hasSymbolicLinkComponent(root) else { throw ContainerLimitsIssue.backupFailed }
+        guard !ContainerPathSafety.hasSymbolicLinkComponent(root) else { throw ContainerLimitsIssue.backupFailed }
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        guard !hasSymbolicLinkComponent(directory) else { throw ContainerLimitsIssue.backupFailed }
+        guard !ContainerPathSafety.hasSymbolicLinkComponent(directory) else { throw ContainerLimitsIssue.backupFailed }
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         try LimitsRecoveryState(sessionID: directory.lastPathComponent, containerID: containerID, createdAt: .now, outcome: .inProgress).write(to: directory)
         try syncDirectory(root)
@@ -833,7 +815,7 @@ public actor ContainerLimitsService {
     }
 
     private static func copyVerified(_ source: URL, to destination: URL) throws {
-        guard !isSymbolicLink(source),
+        guard !ContainerPathSafety.isSymbolicLink(source),
               let values = try? source.resourceValues(forKeys: [.isRegularFileKey]),
               values.isRegularFile == true else { throw ContainerLimitsIssue.backupFailed }
         // Require a copy-on-write clone so sparse disk holes never expand into a full disk copy.
@@ -953,8 +935,8 @@ struct AppleContainerLimitsRuntime: ContainerLimitsRuntime {
         guard let snapshot = snapshots.first else { return nil }
         guard snapshots.count == 1, snapshot.id == id else { throw ContainerLimitsIssue.staleReview }
         let bundlePath = root.appendingPathComponent("containers", isDirectory: true).appendingPathComponent(id, isDirectory: true).standardizedFileURL
-        guard Self.isWithin(bundlePath, root: root.appendingPathComponent("containers", isDirectory: true)),
-              !Self.hasSymbolicLinkComponent(root), !Self.hasSymbolicLinkComponent(bundlePath) else {
+        guard ContainerPathSafety.isWithin(bundlePath, root: root.appendingPathComponent("containers", isDirectory: true)),
+              !ContainerPathSafety.hasSymbolicLinkComponent(root), !ContainerPathSafety.hasSymbolicLinkComponent(bundlePath) else {
             throw ContainerLimitsIssue.unsupportedContainer
         }
         let runtimeConfig = try RuntimeConfiguration.readRuntimeConfiguration(from: bundlePath)
@@ -1021,7 +1003,7 @@ struct AppleContainerLimitsRuntime: ContainerLimitsRuntime {
     func replaceColdRuntimeConfiguration(_ configuration: RuntimeConfiguration) async throws {
         let path = configuration.runtimeConfigurationPath
         let parent = path.deletingLastPathComponent()
-        guard !Self.hasSymbolicLinkComponent(path), !Self.hasSymbolicLinkComponent(parent) else { throw ContainerLimitsIssue.replacementFailed }
+        guard !ContainerPathSafety.hasSymbolicLinkComponent(path), !ContainerPathSafety.hasSymbolicLinkComponent(parent) else { throw ContainerLimitsIssue.replacementFailed }
         let temporary = parent.appendingPathComponent("runtime-configuration-\(UUID().uuidString).tmp")
         guard let expectedConfig = configuration.containerConfiguration else {
             throw ContainerLimitsIssue.replacementFailed
@@ -1097,23 +1079,6 @@ struct AppleContainerLimitsRuntime: ContainerLimitsRuntime {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func isSymbolicLink(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
-    }
-
-    private static func hasSymbolicLinkComponent(_ url: URL) -> Bool {
-        var cursor = url.standardizedFileURL
-        while cursor.path != "/" {
-            if isSymbolicLink(cursor) { return true }
-            cursor.deleteLastPathComponent()
-        }
-        return false
-    }
-
-    private static func isWithin(_ url: URL, root: URL) -> Bool {
-        let root = root.standardizedFileURL.path.hasSuffix("/") ? root.standardizedFileURL.path : root.standardizedFileURL.path + "/"
-        return url.standardizedFileURL.path.hasPrefix(root)
-    }
 }
 
 /// The native list has no display/capture limit and includes stopped containers.
@@ -1168,5 +1133,62 @@ struct AppleLimitsRecoveryInventory: LimitsRecoveryInventoryReading {
             guard configurations[snapshot.id] == (try encoder.encode(snapshot.configuration)) else { throw LimitsRecoveryError.incompleteInventory }
         }
         return LimitsRecoveryInventory(referencedFiles: paths, complete: true, containerIDs: Set(configurations.keys))
+    }
+}
+
+/// Path checks shared by ContainerLimitsService and AppleContainerLimitsRuntime.
+/// Both used to keep private copies, and the copies disagreed.
+enum ContainerPathSafety {
+    static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+    }
+
+    /// Returns true when the path or any of its parent directories is a symbolic link.
+    ///
+    /// The supplied components are inspected as given. Foundation standardization can
+    /// rewrite /private/tmp into the /tmp symlink, which would report a link that the
+    /// caller never named. Components are walked from the path list rather than by
+    /// deleting the last component, because a path that ends in ".." does not get shorter.
+    static func hasSymbolicLinkComponent(_ url: URL) -> Bool {
+        let components = url.pathComponents
+        let isAbsolute = components.first == "/"
+        var prefix = URL(fileURLWithPath: isAbsolute ? "/" : "", isDirectory: true)
+        for component in components.dropFirst(isAbsolute ? 1 : 0) {
+            prefix.appendPathComponent(component)
+            if isSymbolicLink(prefix) { return true }
+        }
+        return false
+    }
+
+    /// Returns true when the path is the root itself or lies underneath it.
+    ///
+    /// Both paths are normalized lexically, which removes "." and ".." without touching the
+    /// file system, and the macOS aliases /tmp, /var and /etc are compared as /private/tmp,
+    /// /private/var and /private/etc. Foundation standardization is not used here because it
+    /// rewrites /private/tmp to /tmp only when the path exists, so an existing root and a
+    /// missing child could be spelled differently and compare as unrelated.
+    static func isWithin(_ url: URL, root: URL) -> Bool {
+        let rootPath = comparablePath(root)
+        let path = comparablePath(url)
+        if path == rootPath { return true }
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        return path.hasPrefix(prefix)
+    }
+
+    private static func comparablePath(_ url: URL) -> String {
+        var components: [String] = []
+        for component in url.pathComponents.dropFirst() {
+            if component == "." || component == "/" { continue }
+            if component == ".." {
+                if !components.isEmpty { components.removeLast() }
+                continue
+            }
+            components.append(component)
+        }
+        let path = "/" + components.joined(separator: "/")
+        for alias in ["/tmp", "/var", "/etc"] where path == alias || path.hasPrefix(alias + "/") {
+            return "/private" + path
+        }
+        return path
     }
 }
