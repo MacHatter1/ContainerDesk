@@ -97,17 +97,7 @@ public struct CommandRequest: Sendable {
 
     /// Redacts common credential-shaped assignments in CLI output even when the value came from the runtime.
     public func sanitizeOutput(_ string: String) -> String {
-        var output = redact(string)
-        let patterns: [(String, String)] = [
-            (#"(?i)((?:[A-Z0-9_.-]*(?:password|passwd|token|secret|authorization|api[_-]?key|access[_-]?key|private[_-]?key)[A-Z0-9_.-]*)\s*=\s*)([^,;\r\n}]+)"#, "$1••••"),
-            (#"(?i)(\"[^\"]*(?:password|passwd|token|secret|authorization|api[_-]?key|access[_-]?key|private[_-]?key)[^\"]*\"\s*:\s*\")[^\"]*(\")"#, "$1••••$2"),
-        ]
-        for (pattern, template) in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            let range = NSRange(output.startIndex..<output.endIndex, in: output)
-            output = regex.stringByReplacingMatches(in: output, range: range, withTemplate: template)
-        }
-        return output
+        SensitiveMetadataKey.redactingCredentialOutput(in: redact(string))
     }
 
     private static func quoteForDisplay(_ value: String) -> String {
